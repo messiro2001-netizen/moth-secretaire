@@ -1,11 +1,8 @@
 /* =====================================================================
    《蛾的写字台 / The Secrétaire of Dustymoth》
-   v2.3 高易读中性书志主题 + 强化顶部督促仪表盘（workbench.css）
+   v2.5 高易读中性书志主题 + 督促仪表盘、三阶段核验与备份提醒样式（workbench.css）
    ---------------------------------------------------------------------
-   - 配色原则：易读性与和谐感第一，对齐《蛾的珠宝柜》纯粹黑白灰书志美学
-   - 暗色模式：彻底移除偏绿/偏棕的脏色偏，改用纯净中性炭灰 + 柔和象牙白
-   - 威慑强化：放大截稿倒计时、专注钟、8px 进度条与今日字数配额横幅
-   - 仅覆盖此文件即可生效，不影响任何功能与本地数据
+   仅覆盖此文件与 workbench.js 即可升级，不影响任何功能与本地数据
    ===================================================================== */
 
 :root {
@@ -32,7 +29,7 @@
     --accent-subtle: rgba(24, 24, 27, 0.055);
     --marker: #52525B;
 
-    /* 督促与提醒功能色（只在需要提醒/威慑时出现，绝不喧宾夺主） */
+    /* 督促与提醒功能色 */
     --alert: #C4322B;
     --alert-bg: rgba(196, 50, 43, 0.08);
     --warn: #B86514;
@@ -51,14 +48,13 @@
 body.dark {
     color-scheme: dark;
 
-    /* 暗色模式：纯净中性深炭灰（零偏绿、零偏棕），高易读层级分明 */
+    /* 暗色模式：纯净中性深炭灰（零偏绿、零偏棕） */
     --bg-canvas: #141416;
     --bg-surface: #1B1B1E;
     --bg-subtle: #222226;
     --bg-input: #25252A;
     --bg-hover: rgba(244, 244, 245, 0.06);
 
-    /* 柔和象牙白，高对比度且不刺眼 */
     --ink-primary: #ECECE9;
     --ink-secondary: #A6A6AE;
     --ink-tertiary: #75757E;
@@ -66,12 +62,10 @@ body.dark {
     --rule-hairline: #2E2E34;
     --rule-strong: #46464F;
 
-    /* 主交互色：纯净暖象牙白（与网站浅色版形成严格黑白镜像） */
     --accent: #ECECE9;
     --accent-subtle: rgba(236, 236, 233, 0.08);
     --marker: #9A9AA3;
 
-    /* 暗色下清晰柔和的提醒色：珊瑚红 / 琥珀金 / 苔绿 */
     --alert: #E86F68;
     --alert-bg: rgba(232, 111, 104, 0.14);
     --warn: #E8AD4F;
@@ -437,7 +431,7 @@ html, body {
 }
 
 /* =====================================================================
-   右侧「蛾式工作台」：高存在感督促仪表盘（截稿 + 专注钟 + 字数配额）
+   右侧「蛾式工作台」：高存在感督促仪表盘
    ===================================================================== */
 .wb-header {
     background: var(--bg-surface);
@@ -445,7 +439,6 @@ html, body {
     flex-shrink: 0;
 }
 
-/* Band 1：稿件切换与操作栏（36px 等高对齐） */
 .wb-doc-bar {
     height: 36px;
     padding: 0 22px;
@@ -488,7 +481,7 @@ html, body {
     gap: 14px;
 }
 
-/* Band 2：高威慑力双栏仪表（左：大字截稿倒计时 ｜ 右：大号专注倒计时） */
+/* Band 2：高威慑力双栏仪表 */
 .wb-instrument-grid {
     display: grid;
     grid-template-columns: 1fr 1fr;
@@ -506,7 +499,7 @@ html, body {
 }
 
 .wb-inst-cell {
-    padding: 14px 22px;
+    padding: 13px 22px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -519,7 +512,6 @@ html, body {
     background: var(--bg-subtle);
 }
 
-/* 将截稿标签与倒计时改为上下排布，给倒计时留出大号醒目展示位 */
 .wb-inst-top {
     display: flex;
     flex-direction: column;
@@ -540,7 +532,6 @@ html, body {
     font-size: 9px;
 }
 
-/* 大字截稿倒计时：一眼就能感受到时间压力 */
 .wb-deadline-readout {
     font-family: var(--font-mono);
     font-size: 19px;
@@ -594,7 +585,7 @@ html, body {
     color: var(--ink-primary);
 }
 
-/* 大号常驻专注钟：强烈的视觉存在感 */
+/* 大号常驻专注钟 */
 .wb-timer-main {
     display: flex;
     align-items: center;
@@ -675,6 +666,21 @@ html, body {
     white-space: nowrap;
 }
 
+/* 计时器下方的配额反馈小条 */
+.wb-timer-plan {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--alert);
+    background: var(--alert-bg);
+    padding: 3px 8px;
+    border-left: 2px solid var(--alert);
+}
+
+.wb-timer-plan:empty {
+    display: none;
+}
+
 /* 计时结束后的非阻塞打卡条 */
 .wb-checkin-drawer {
     display: none;
@@ -697,12 +703,12 @@ html, body {
     font-weight: 600;
 }
 
-/* Band 3：强提示字数进度与今日配额 */
+/* Band 3：阶段感知进度区 */
 .wb-progress-band {
-    padding: 14px 22px 15px;
+    padding: 13px 22px 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
 }
 
 .wb-progress-top {
@@ -710,7 +716,7 @@ html, body {
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    gap: 10px;
 }
 
 .wb-stage-group {
@@ -774,7 +780,6 @@ html, body {
     border-color: var(--ink-primary);
 }
 
-/* 让「字数分配」变成醒目可点击的轮廓按钮 */
 #wb-quota-open {
     height: 26px;
     padding: 0 10px;
@@ -793,7 +798,6 @@ html, body {
     text-decoration: none;
 }
 
-/* 加粗至 8px 的高对比进度条，一眼看清推进度 */
 .wb-progress-track {
     width: 100%;
     height: 8px;
@@ -830,9 +834,8 @@ html, body {
     color: var(--ink-primary);
 }
 
-/* 今日配额强提醒横幅（无内容时自动隐藏） */
 .wb-quota-readout {
-    font-size: 13px;
+    font-size: 12.5px;
     font-weight: 700;
     color: var(--alert);
     background: var(--alert-bg);
@@ -840,8 +843,78 @@ html, body {
     padding: 4px 10px;
 }
 
+.wb-quota-readout.ok {
+    color: var(--ok);
+    background: var(--ok-bg);
+    border-left-color: var(--ok);
+}
+
+.wb-quota-readout.warn {
+    color: var(--warn);
+    background: var(--warn-bg);
+    border-left-color: var(--warn);
+}
+
 .wb-quota-readout:empty {
     display: none;
+}
+
+/* 粗修 / 精修专属紧凑核验清单面板 */
+.wb-stage-panel {
+    display: none;
+    padding: 9px 12px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--rule-hairline);
+    border-left: 3px solid var(--ink-primary);
+    flex-direction: column;
+    gap: 7px;
+}
+
+.wb-stage-panel.show {
+    display: flex;
+}
+
+.wb-stage-panel-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 11.5px;
+    color: var(--ink-secondary);
+}
+
+.wb-stage-checklist {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px 14px;
+}
+
+@media screen and (max-width: 680px) {
+    .wb-stage-checklist {
+        grid-template-columns: 1fr;
+    }
+}
+
+.wb-stage-chk-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--ink-primary);
+    cursor: pointer;
+    user-select: none;
+}
+
+.wb-stage-chk-item input {
+    margin-top: 2px;
+    flex-shrink: 0;
+}
+
+.wb-stage-chk-item.done span {
+    text-decoration: line-through;
+    color: var(--ink-tertiary);
 }
 
 /* ---------- 通用按钮与文字链接 ---------- */
@@ -1001,7 +1074,6 @@ html, body {
     padding-bottom: 0;
 }
 
-/* 老板雷点区：清晰但克制的警示框 */
 .wb-section.wb-redline-sec {
     padding: 14px 16px 16px;
     border: 1px solid var(--rule-hairline);
@@ -1072,7 +1144,6 @@ html, body {
     background: var(--bg-surface);
 }
 
-/* 纯净大草稿箱 */
 .wb-draft-paper {
     width: 100%;
     min-height: calc(100vh - 380px);
@@ -1408,12 +1479,16 @@ html, body {
     padding-top: 4px;
 }
 
-/* 码字手账数据条 */
+/* 码字手账 & 旧手稿堆数据条 */
 .wb-stats-strip {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
     border: 1px solid var(--rule-hairline);
     background: var(--bg-subtle);
+}
+
+.wb-stats-strip.cols-2 {
+    grid-template-columns: repeat(2, 1fr);
 }
 
 .wb-stat-box {
@@ -1439,6 +1514,26 @@ html, body {
     letter-spacing: 0.04em;
 }
 
+/* 旧手稿堆搜索合计高亮条 */
+.wb-search-sum {
+    display: none;
+    padding: 8px 12px;
+    background: var(--ok-bg);
+    border-left: 3px solid var(--ok);
+    font-family: var(--font-mono);
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ok);
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.wb-search-sum.show {
+    display: flex;
+}
+
 .wb-record-item {
     display: flex;
     align-items: flex-start;
@@ -1460,6 +1555,13 @@ html, body {
     font-family: var(--font-mono);
     font-size: 11.5px;
     color: var(--ink-tertiary);
+}
+
+.wb-record-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
 }
 
 /* ---------- 弹窗遮罩 ---------- */
@@ -1587,3 +1689,52 @@ html, body {
 }
 
 .wb-toast.show { opacity: 1; }
+
+/* ---------- v2.5 新增：备份提醒胶囊与归档清空选项 ---------- */
+.wb-footer-left {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.wb-backup-remind {
+    display: none;
+    border: 1px solid var(--warn);
+    background: var(--warn-bg);
+    color: var(--warn);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 8px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: opacity 0.15s;
+}
+
+.wb-backup-remind.show {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+.wb-backup-remind:hover {
+    opacity: 0.85;
+}
+
+.wb-arc-clear-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    padding: 8px 10px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--rule-hairline);
+    font-size: 12.5px;
+    color: var(--ink-primary);
+    cursor: pointer;
+    user-select: none;
+}
+
+.wb-arc-clear-wrap.hidden {
+    display: none;
+}

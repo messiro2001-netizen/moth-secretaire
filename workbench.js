@@ -1,31 +1,52 @@
 /* =====================================================================
-   《蛾的写字台 / The Secrétaire of Dustymoth》v2.1 工作台引擎（workbench.js）
-   更新亮点：
-   - 计时器常驻顶部截稿日右侧，可边开计时器边翻看人设/大纲/灵感卡片盒
-   - 计时运行中标签页同步显示倒计时；结束后在顶部弹出打卡条，不打断当前页签
-   - 顶部字数分配区与阶段切换重构为宽松的瑞士网格仪表盘
-   - 完全兼容 v2 / v1 本地缓存与 .js 备份文件
+   《蛾的写字台 / The Secrétaire of Dustymoth》v2.5 工作台引擎（workbench.js）
+   v2.4 返修更新：
+   1. 字数分配与计时器联动：主页与计时器下方实时显示「还需要工作 X 个 X 分钟」
+      （支持在弹窗或计时器档位 5m/10m/15m/25m 随时切换并即时重算）
+   2. 三阶段实用化改造：
+      - 草稿：字数推进条 + 110% 冗余参考线 + 今日字数与专注块配额
+      - 粗修：自动切换为 4 项结构/逻辑/防OOC核验清单 + 联动待写清单与大纲进度
+      - 精修：自动切换为 4 项文风/减水词/节奏终审清单 + 交付字数区间诊断
+   3. 完稿归档与旧手稿堆升级：
+      - 明确记录并可随时编辑每篇完稿字数
+      - 顶部常驻全馆创作总字数；输入搜索词（支持空格多关键词/点标签筛选）实时合计命中篇数与总字数
+   4. 修正提示语语法错别字（「写就得」→「写就的」）
    ===================================================================== */
 
 (function () {
     const STORAGE_KEY_V2 = "moth_secretaire_v2";
     const STORAGE_KEY_V1 = "writing_dojo_workbench_v1";
     const ORIGINAL_DOC_TITLE = document.title || "蛾的写字台";
+    const VALID_BLOCKS = [5, 10, 15, 25];
 
     const STAGE_INFO = {
         draft: {
             label: "草稿",
-            hint: "草稿（建议写到目标字数的 110%，留出删改余量）"
+            hint: "草稿（先把骨架和字数写出来，建议写到目标的 110%）"
         },
         rough: {
             label: "粗修",
-            hint: "粗修（通读检查逻辑漏洞、节奏与人设一致性）"
+            hint: "粗修（专注检查逻辑、人设与老板要素，不纠结措辞）"
         },
         polish: {
             label: "精修",
-            hint: "精修（打磨文风、删减多余修饰与细化重要描写）"
+            hint: "精修（对照文风基准删水词、顺对话、终审交稿）"
         }
     };
+
+    const ROUGH_CHECK_ITEMS = [
+        "核对老板雷点 / OOC红线与待写清单无遗漏",
+        "检查时间线、场景衔接与前后伏笔闭环",
+        "确认角色行动符合人设（欲望、缺陷与关系张力）",
+        "删减拖沓过渡段，理顺情绪起伏与高潮节奏"
+    ];
+
+    const POLISH_CHECK_ITEMS = [
+        "对照「文风基准段落」校准全篇语感与氛围",
+        "精简水词（删多余“……地”副词、削弱堆砌形容词）",
+        "默读/朗读对话，检查口癖、潜台词与呼吸断句",
+        "终审错别字、标点规范、排版与交稿格式"
+    ];
 
     const ENCOURAGE_QUOTES = [
         "写一个句子也比不写好。蛾晃了晃触角，如此说道。来颗糖果奖励一下？",
@@ -54,6 +75,10 @@
         return todayDateStr() + " " + hh + ":" + mm + ":" + ss;
     }
 
+    function fmtNum(n) {
+        return (Number(n) || 0).toLocaleString("zh-CN");
+    }
+
     function cloneRows(rows) {
         return (rows || []).map(function (r) {
             return {
@@ -64,6 +89,14 @@
                 done: !!r.done
             };
         });
+    }
+
+    function normalizeBoolArray(arr, len) {
+        const out = [];
+        for (let i = 0; i < len; i++) {
+            out.push(Array.isArray(arr) ? !!arr[i] : false);
+        }
+        return out;
     }
 
     function createSlot(title) {
@@ -79,6 +112,9 @@
             currentWords: 0,
             planDays: 0,
             speedPer15: 500,
+            blockMin: 15,
+            roughChecks: normalizeBoolArray(null, ROUGH_CHECK_ITEMS.length),
+            polishChecks: normalizeBoolArray(null, POLISH_CHECK_ITEMS.length),
             coreConcept: "",
             redLines: "",
             checklist: [],
@@ -103,6 +139,9 @@
         s.currentWords = Math.max(0, Number(raw.currentWords) || 0);
         s.planDays = Math.max(0, Number(raw.planDays) || 0);
         s.speedPer15 = Math.max(1, Number(raw.speedPer15) || 500);
+        s.blockMin = VALID_BLOCKS.includes(Number(raw.blockMin)) ? Number(raw.blockMin) : 15;
+        s.roughChecks = normalizeBoolArray(raw.roughChecks, ROUGH_CHECK_ITEMS.length);
+        s.polishChecks = normalizeBoolArray(raw.polishChecks, POLISH_CHECK_ITEMS.length);
         s.coreConcept = raw.coreConcept || "";
         s.redLines = raw.redLines || "";
         s.checklist = Array.isArray(raw.checklist) ? raw.checklist.map(function (c) {
@@ -143,6 +182,10 @@
                 totalLamps: 0,
                 todayDate: todayDateStr(),
                 todayCount: 0
+            },
+            backupMeta: {
+                lastBackupAt: 0,
+                changesSinceBackup: 0
             }
         };
     }
@@ -190,6 +233,10 @@
             g.stats.totalLamps = Math.max(0, Number(raw.stats.totalLamps) || 0);
             g.stats.todayDate = raw.stats.todayDate || todayDateStr();
             g.stats.todayCount = g.stats.todayDate === todayDateStr() ? Math.max(0, Number(raw.stats.todayCount) || 0) : 0;
+        }
+        if (raw.backupMeta && typeof raw.backupMeta === "object") {
+            g.backupMeta.lastBackupAt = Math.max(0, Number(raw.backupMeta.lastBackupAt) || 0);
+            g.backupMeta.changesSinceBackup = Math.max(0, Number(raw.backupMeta.changesSinceBackup) || 0);
         }
         return g;
     }
@@ -242,16 +289,20 @@
     let state = loadState();
     let pendingTemplateKey = null;
     let pendingImportPayload = null;
+    let editingArchiveId = null;
+    let archivingSlotId = null;
     let activeCardTag = "__ALL__";
     let cardSearchText = "";
     let archiveSearchText = "";
+    let lastEditCountAt = 0;
 
-    // 常驻计时器状态
-    let timerPresetMin = 15;
-    let timerTotalSec = 15 * 60;
-    let timerRemainSec = 15 * 60;
+    // 常驻计时器状态（基于真实时间戳，防后台标签页降频变慢）
+    let timerPresetMin = getActiveSlot().blockMin || 15;
+    let timerTotalSec = timerPresetMin * 60;
+    let timerRemainSec = timerTotalSec;
+    let timerEndTimestamp = null;
     let timerInterval = null;
-    let lastFinishedMinutes = 15;
+    let lastFinishedMinutes = timerPresetMin;
 
     function getActiveSlot() {
         let slot = state.slots.find(function (s) { return s.id === state.activeSlotId; });
@@ -270,8 +321,72 @@
         }
     }
 
-    function saveState() {
+    function ensureBackupMeta() {
+        if (!state.global.backupMeta || typeof state.global.backupMeta !== "object") {
+            state.global.backupMeta = { lastBackupAt: 0, changesSinceBackup: 0 };
+        }
+        return state.global.backupMeta;
+    }
+
+    function markBackedUp() {
+        const bm = ensureBackupMeta();
+        bm.lastBackupAt = Date.now();
+        bm.changesSinceBackup = 0;
+        saveState(false);
+        renderBackupReminder();
+    }
+
+    function renderBackupReminder() {
+        const btn = document.getElementById("wb-backup-remind");
+        if (!btn) return;
+        const bm = ensureBackupMeta();
+        const totalItems = state.global.cards.length + state.global.ledger.length + state.global.archive.length;
+        const hasAnyContent = totalItems > 0 || state.slots.some(function (s) {
+            return (s.notes && s.notes.trim()) || (s.coreConcept && s.coreConcept.trim()) ||
+                s.characters.length > 0 || s.checklist.length > 0;
+        });
+
+        if (!hasAnyContent) {
+            btn.classList.remove("show");
+            return;
+        }
+
+        const now = Date.now();
+        const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+        let label = "";
+
+        if (!bm.lastBackupAt) {
+            if (totalItems >= 5 || bm.changesSinceBackup >= 8) {
+                label = "● 建议备份（尚未备份）";
+            }
+        } else {
+            const elapsed = now - bm.lastBackupAt;
+            const days = Math.floor(elapsed / (24 * 60 * 60 * 1000));
+            if (elapsed >= sevenDaysMs && bm.changesSinceBackup > 0) {
+                label = "● 距上次备份已 " + days + " 天";
+            } else if (bm.changesSinceBackup >= 20) {
+                label = "● 已有较多更新，建议备份";
+            }
+        }
+
+        if (label) {
+            btn.textContent = label;
+            btn.classList.add("show");
+        } else {
+            btn.classList.remove("show");
+        }
+    }
+
+    function saveState(trackEdit) {
         try {
+            if (trackEdit !== false) {
+                const nowMs = Date.now();
+                if (trackEdit === "major" || nowMs - lastEditCountAt > 20000) {
+                    const bm = ensureBackupMeta();
+                    bm.changesSinceBackup += 1;
+                    lastEditCountAt = nowMs;
+                }
+            }
             localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(state));
             const statusEl = document.getElementById("wb-save-status");
             if (statusEl) {
@@ -281,6 +396,7 @@
                 const ss = String(now.getSeconds()).padStart(2, "0");
                 statusEl.textContent = "已自动保存 " + hh + ":" + mm + ":" + ss;
             }
+            renderBackupReminder();
         } catch (e) {
             console.warn("保存本地缓存失败", e);
         }
@@ -334,12 +450,71 @@
         return { text: "距截稿还有 " + days + " 天 " + remHours + " 小时", cls: days >= 3 ? "ok" : "warn" };
     }
 
+    function calcDeadlineShortSuffix(dtStr) {
+        const target = parseDeadlineDate(dtStr);
+        if (!target) return "";
+        const diffMs = target.getTime() - Date.now();
+        if (diffMs < 0) {
+            const absMin = Math.floor(Math.abs(diffMs) / 60000);
+            const days = Math.floor(absMin / 1440);
+            if (days >= 1) return " [超时" + days + "天]";
+            const hours = Math.max(1, Math.floor(absMin / 60));
+            return " [超时" + hours + "小时]";
+        }
+        const totalMin = Math.ceil(diffMs / 60000);
+        if (totalMin < 60) return " [剩" + Math.max(1, totalMin) + "分]";
+        const totalHours = Math.floor(totalMin / 60);
+        if (totalHours < 24) return " [剩" + totalHours + "小时]";
+        const days = Math.floor(totalHours / 24);
+        return " [剩" + days + "天]";
+    }
+
     function calcDaysToDeadline(dtStr) {
         const target = parseDeadlineDate(dtStr);
         if (!target) return 0;
         const diffMs = target.getTime() - Date.now();
         if (diffMs <= 0) return 1;
         return Math.max(1, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
+    }
+
+    // 统一计算字数配额与专注块数量
+    function calcWorkloadMetrics(slot) {
+        const target = Math.max(0, Number(slot.targetWords) || 0);
+        const current = Math.max(0, Number(slot.currentWords) || 0);
+        const remain = Math.max(0, target - current);
+        const speed15 = Math.max(1, Number(slot.speedPer15) || 500);
+        const blockMin = VALID_BLOCKS.includes(Number(slot.blockMin)) ? Number(slot.blockMin) : timerPresetMin;
+        const speedPerMin = speed15 / 15;
+        const wordsPerBlock = Math.max(1, speedPerMin * blockMin);
+
+        const deadlineDate = parseDeadlineDate(slot.deadline);
+        const urgent24h = !!(deadlineDate && (deadlineDate.getTime() - Date.now() <= 24 * 60 * 60 * 1000));
+        const days = slot.planDays > 0 ? slot.planDays : calcDaysToDeadline(slot.deadline);
+
+        const totalBlocks = remain > 0 ? Math.max(1, Math.ceil(remain / wordsPerBlock)) : 0;
+        let dailyWords = 0;
+        let dailyBlocks = 0;
+        if (remain > 0) {
+            if (urgent24h) {
+                dailyWords = remain;
+                dailyBlocks = totalBlocks;
+            } else if (days > 0) {
+                dailyWords = Math.ceil(remain / days);
+                dailyBlocks = Math.max(1, Math.ceil(dailyWords / wordsPerBlock));
+            }
+        }
+        return {
+            target: target,
+            current: current,
+            remain: remain,
+            speed15: speed15,
+            blockMin: blockMin,
+            urgent24h: urgent24h,
+            days: days,
+            totalBlocks: totalBlocks,
+            dailyWords: dailyWords,
+            dailyBlocks: dailyBlocks
+        };
     }
 
     function downloadFile(filename, content, mimeType) {
@@ -389,9 +564,23 @@
         throw new Error("无法识别的备份内容");
     }
 
+    function syncTimerPresetTo(mins, keepRunning) {
+        const validMin = VALID_BLOCKS.includes(Number(mins)) ? Number(mins) : 15;
+        timerPresetMin = validMin;
+        document.querySelectorAll(".wb-preset-link").forEach(function (b) {
+            b.classList.toggle("active", Number(b.dataset.min) === validMin);
+        });
+        if (!keepRunning || !timerInterval) {
+            stopTimer();
+            timerTotalSec = validMin * 60;
+            timerRemainSec = timerTotalSec;
+            lastFinishedMinutes = validMin;
+            updateTimerUI();
+        }
+    }
+
     // ==================== 构建界面 ====================
     function buildUI() {
-        // 1. 窄屏 / 半屏切换条
         const mobBar = document.createElement("div");
         mobBar.id = "wb-mobile-bar";
         mobBar.innerHTML =
@@ -418,7 +607,6 @@
             else document.body.classList.toggle("dark");
         });
 
-        // 2. 右侧工作台主容器
         const root = document.createElement("aside");
         root.id = "wb-root";
         root.innerHTML =
@@ -434,7 +622,7 @@
             '    </div>' +
             '  </div>' +
 
-            '  <!-- Band 2：左截稿 ｜ 右常驻计时器（任何页签均可边计时边查资料） -->' +
+            '  <!-- Band 2：左截稿 ｜ 右常驻计时器 -->' +
             '  <div class="wb-instrument-grid">' +
             '    <div class="wb-inst-cell">' +
             '      <div class="wb-inst-top">' +
@@ -460,6 +648,7 @@
             '        </div>' +
             '        <span id="wb-lamp-bar" class="wb-lamp-mini"></span>' +
             '      </div>' +
+            '      <div id="wb-timer-plan" class="wb-timer-plan"></div>' +
             '    </div>' +
             '  </div>' +
 
@@ -475,7 +664,7 @@
             '    </div>' +
             '  </div>' +
 
-            '  <!-- Band 3：写作阶段 + 宽敞字数进度与配额 -->' +
+            '  <!-- Band 3：写作阶段感知进度区 -->' +
             '  <div class="wb-progress-band">' +
             '    <div class="wb-progress-top">' +
             '      <div class="wb-stage-group">' +
@@ -498,6 +687,14 @@
             '    <div class="wb-progress-meta">' +
             '      <span id="wb-progress-text">尚未设定目标字数</span>' +
             '      <span id="wb-quota-text" class="wb-quota-readout"></span>' +
+            '    </div>' +
+            '    <!-- 粗修 / 精修专属自检反馈区 -->' +
+            '    <div id="wb-stage-panel" class="wb-stage-panel">' +
+            '      <div class="wb-stage-panel-head">' +
+            '        <span id="wb-stage-panel-summary"></span>' +
+            '        <button type="button" class="wb-link-btn accent" id="wb-stage-shortcut"></button>' +
+            '      </div>' +
+            '      <div id="wb-stage-checklist" class="wb-stage-checklist"></div>' +
             '    </div>' +
             '  </div>' +
             '</div>' +
@@ -564,7 +761,7 @@
             '  <div class="wb-pane" data-pane="style">' +
             '    <section class="wb-section">' +
             '      <div class="wb-sec-head"><span class="wb-sec-title">文风基准段落</span><span class="wb-hint">常回来看看自己要写出怎样的质感</span></div>' +
-            '      <textarea id="wb-style-ref" class="wb-textarea wb-serif" rows="11" placeholder="将搜集而来或自己写就得参考段落粘贴在这里..."></textarea>' +
+            '      <textarea id="wb-style-ref" class="wb-textarea wb-serif" rows="11" placeholder="将搜集而来或自己写就的参考段落粘贴在这里..."></textarea>' +
             '    </section>' +
             '    <section class="wb-section">' +
             '      <div class="wb-sec-head"><span class="wb-sec-title">本篇意象 / 情绪库</span><span class="wb-hint">天气、气味、反复回收的道具</span></div>' +
@@ -572,19 +769,20 @@
             '    </section>' +
             '  </div>' +
 
-            '  <!-- 页签 4：大草稿箱（纯净纸面） -->' +
+            '  <!-- 页签 4：大草稿箱 -->' +
             '  <div class="wb-pane" data-pane="drafts">' +
             '    <div class="wb-sec-head">' +
             '      <span class="wb-sec-title">大草稿箱 <span class="wb-hint">· 写一个句子也算胜利</span></span>' +
             '      <div class="wb-row">' +
             '        <span id="wb-char-count" class="wb-hint" style="font-family:var(--font-mono);">0 字</span>' +
+            '        <button type="button" class="wb-link-btn accent" id="wb-sync-draft-words">同步到已写</button>' +
             '        <button type="button" class="wb-link-btn" id="wb-copy-draft">复制草稿</button>' +
             '      </div>' +
             '    </div>' +
             '    <textarea id="wb-notes" class="wb-draft-paper" placeholder="灵光一闪的台词、练笔片段都可以先扔在这里..."></textarea>' +
             '  </div>' +
 
-            '  <!-- 页签 5：全局抽屉（跨稿件共享） -->' +
+            '  <!-- 页签 5：全局抽屉 -->' +
             '  <div class="wb-pane" data-pane="global">' +
             '    <div class="wb-subtabs-bar">' +
             '      <div class="wb-subtabs">' +
@@ -655,15 +853,23 @@
             '    <!-- 子抽屉 3：旧手稿堆 -->' +
             '    <div class="wb-subpane" data-subpane="archive">' +
             '      <div class="wb-sec-head">' +
-            '        <span id="wb-archive-stats" class="wb-sec-title">累计完稿 0 篇 ｜ 合计 0 字</span>' +
+            '        <span class="wb-sec-title">旧手稿堆 · 创作总览</span>' +
             '        <div class="wb-row">' +
             '          <button type="button" class="wb-link-btn" id="wb-exp-archive-txt">单导(.txt)</button>' +
             '          <button type="button" class="wb-link-btn" id="wb-exp-archive-js">单导(.js)</button>' +
             '        </div>' +
             '      </div>' +
+            '      <div class="wb-stats-strip cols-2">' +
+            '        <div class="wb-stat-box"><div id="wb-arc-total-count" class="wb-stat-val">0 篇</div><div class="wb-stat-lbl">累计完稿篇数</div></div>' +
+            '        <div class="wb-stat-box"><div id="wb-arc-total-words" class="wb-stat-val">0 字</div><div class="wb-stat-lbl">创作总字数</div></div>' +
+            '      </div>' +
             '      <div class="wb-row">' +
-            '        <input type="text" id="wb-archive-search" class="wb-input" style="flex:1;" placeholder="搜老板名、CP、稿件名或标签...">' +
+            '        <input type="text" id="wb-archive-search" class="wb-input" style="flex:1;" placeholder="搜老板名、CP、稿件名、日期或标签（空格可多词组合）...">' +
             '        <button type="button" class="wb-btn wb-btn-primary" id="wb-archive-manual-btn">手动补录</button>' +
+            '      </div>' +
+            '      <div id="wb-archive-search-sum" class="wb-search-sum">' +
+            '        <span id="wb-archive-search-sum-text"></span>' +
+            '        <button type="button" class="wb-link-btn" id="wb-archive-clear-search">清空筛选</button>' +
             '      </div>' +
             '      <div id="wb-archive-list"></div>' +
             '    </div>' +
@@ -672,7 +878,10 @@
 
             '<div class="wb-footer-wrap">' +
             '  <div class="wb-footer">' +
-            '    <span id="wb-save-status">本地缓存已就绪</span>' +
+            '    <div class="wb-footer-left">' +
+            '      <span id="wb-save-status">本地缓存已就绪</span>' +
+            '      <button type="button" id="wb-backup-remind" class="wb-backup-remind" title="点击立即导出整台 .js 备份，防止清缓存丢失数据"></button>' +
+            '    </div>' +
             '    <div class="wb-footer-actions">' +
             '      <button type="button" class="wb-link-btn" id="wb-export-slot-txt">导出本稿(.txt)</button>' +
             '      <button type="button" class="wb-link-btn" id="wb-export-all-js">整台备份(.js)</button>' +
@@ -686,7 +895,6 @@
 
         document.body.appendChild(root);
 
-        // 隐藏的文件选择器
         const fileInput = document.createElement("input");
         fileInput.type = "file";
         fileInput.id = "wb-file-import";
@@ -694,7 +902,7 @@
         fileInput.style.display = "none";
         document.body.appendChild(fileInput);
 
-        // 弹窗 1：写作配额计算器
+        // 弹窗 1：写作配额计算器（含单次专注时长选择）
         const quotaModal = document.createElement("div");
         quotaModal.id = "wb-quota-modal";
         quotaModal.className = "wb-modal-mask";
@@ -703,7 +911,17 @@
             '  <h3 class="wb-modal-title">写作配额计算</h3>' +
             '  <div><span class="wb-sub-label">总共目标字数（字）</span><input type="number" min="0" id="wb-q-target" class="wb-input" placeholder="如 5000"></div>' +
             '  <div><span class="wb-sub-label">我的平均时速（每 15 分钟大约能写多少字，如 500）</span><input type="number" min="1" id="wb-q-speed" class="wb-input" placeholder="500"></div>' +
-            '  <div><span class="wb-sub-label">计划分几天写完（不填则自动按截稿日算）</span><input type="number" min="0" id="wb-q-days" class="wb-input" placeholder="留空自动按截稿日计算"></div>' +
+            '  <div class="wb-row">' +
+            '    <div style="flex:1;"><span class="wb-sub-label">计划分几天写完（留空按截稿日）</span><input type="number" min="0" id="wb-q-days" class="wb-input" placeholder="自动按截稿日"></div>' +
+            '    <div style="flex:1;"><span class="wb-sub-label">单次专注时长（同步到计时器）</span>' +
+            '      <select id="wb-q-block" class="wb-tpl-select" style="width:100%;height:36px;">' +
+            '        <option value="5">5 分钟 · 破冰</option>' +
+            '        <option value="10">10 分钟 · 倾泻</option>' +
+            '        <option value="15" selected>15 分钟 · 练笔</option>' +
+            '        <option value="25">25 分钟 · 专注</option>' +
+            '      </select>' +
+            '    </div>' +
+            '  </div>' +
             '  <div id="wb-q-result" class="wb-modal-result"></div>' +
             '  <div class="wb-modal-actions">' +
             '    <button type="button" class="wb-btn" id="wb-q-close">关闭</button>' +
@@ -712,7 +930,7 @@
             '</div>';
         document.body.appendChild(quotaModal);
 
-        // 弹窗 2：完稿归档 / 手动补录
+        // 弹窗 2：完稿归档 / 手动补录 / 编辑旧手稿
         const arcModal = document.createElement("div");
         arcModal.id = "wb-archive-modal";
         arcModal.className = "wb-modal-mask";
@@ -722,12 +940,16 @@
             '  <div id="wb-arc-confirm-msg" class="wb-hint"></div>' +
             '  <div><span class="wb-sub-label">稿件名</span><input type="text" id="wb-arc-title" class="wb-input"></div>' +
             '  <div><span class="wb-sub-label">老板 / 委托人</span><input type="text" id="wb-arc-client" class="wb-input" placeholder="如：自用 / 某位老板"></div>' +
-            '  <div><span class="wb-sub-label">CP / 题材标签（用空格分隔）</span><input type="text" id="wb-arc-tags" class="wb-input" placeholder="如：冬日 短篇 刀剑乱舞"></div>' +
+            '  <div><span class="wb-sub-label">CP / 题材标签（用空格分隔，方便日后按CP统计总字数）</span><input type="text" id="wb-arc-tags" class="wb-input" placeholder="如：冬日 短篇 刀剑乱舞"></div>' +
             '  <div class="wb-row">' +
-            '    <div style="flex:1;"><span class="wb-sub-label">最终字数</span><input type="number" min="0" id="wb-arc-words" class="wb-input"></div>' +
+            '    <div style="flex:1;"><span class="wb-sub-label">完稿字数（计入总字数）</span><input type="number" min="0" id="wb-arc-words" class="wb-input" placeholder="如 5200"></div>' +
             '    <div style="flex:1;"><span class="wb-sub-label">完稿日期</span><input type="date" id="wb-arc-date" class="wb-input"></div>' +
             '  </div>' +
             '  <div><span class="wb-sub-label">一句话备注（选填，如：结局被夸了）</span><input type="text" id="wb-arc-note" class="wb-input"></div>' +
+            '  <label id="wb-arc-clear-wrap" class="wb-arc-clear-wrap">' +
+            '    <input type="checkbox" id="wb-arc-clear-slot">' +
+            '    <span>归档完成后清空当前槽位</span>' +
+            '  </label>' +
             '  <div class="wb-modal-actions">' +
             '    <button type="button" class="wb-btn" id="wb-arc-cancel">取消</button>' +
             '    <button type="button" class="wb-btn wb-btn-primary" id="wb-arc-confirm">确认收入旧手稿堆</button>' +
@@ -752,13 +974,11 @@
             '</div>';
         document.body.appendChild(impModal);
 
-        // 轻提示条
         const toast = document.createElement("div");
         toast.id = "wb-toast";
         toast.className = "wb-toast";
         document.body.appendChild(toast);
 
-        // 填充大纲节拍模版
         const tplSelect = document.getElementById("wb-tpl-select");
         const templates = window.OUTLINE_TEMPLATES || {};
         Object.keys(templates).forEach(function (key) {
@@ -770,7 +990,10 @@
 
         bindEvents();
         renderAll();
-        setInterval(renderDeadline, 60000);
+        setInterval(function () {
+            renderDeadline();
+            renderSlotSelector();
+        }, 60000);
     }
 
     // ==================== 事件绑定 ====================
@@ -778,6 +1001,7 @@
         document.getElementById("wb-slot-select").addEventListener("change", function (e) {
             state.activeSlotId = e.target.value;
             hideTemplateConfirm();
+            syncTimerPresetTo(getActiveSlot().blockMin || 15, true);
             saveState();
             renderAll();
         });
@@ -789,6 +1013,7 @@
             state.slots.push(slot);
             state.activeSlotId = slot.id;
             hideTemplateConfirm();
+            syncTimerPresetTo(slot.blockMin, true);
             saveState();
             renderAll();
         });
@@ -817,13 +1042,16 @@
             renderAll();
         });
 
+        // 完稿归档 / 手动补录 / 编辑旧手稿
         document.getElementById("wb-slot-archive").addEventListener("click", function () {
-            openArchiveModal(true, getActiveSlot());
+            openArchiveModal("slot", getActiveSlot());
         });
         document.getElementById("wb-archive-manual-btn").addEventListener("click", function () {
-            openArchiveModal(false, null);
+            openArchiveModal("manual", null);
         });
         document.getElementById("wb-arc-cancel").addEventListener("click", function () {
+            editingArchiveId = null;
+            archivingSlotId = null;
             document.getElementById("wb-archive-modal").classList.remove("show");
         });
         document.getElementById("wb-arc-confirm").addEventListener("click", function () {
@@ -834,6 +1062,26 @@
             const words = Math.max(0, Number(document.getElementById("wb-arc-words").value) || 0);
             const finishedAt = document.getElementById("wb-arc-date").value || todayDateStr();
             const note = document.getElementById("wb-arc-note").value.trim();
+            const shouldClearSlot = !!(archivingSlotId && document.getElementById("wb-arc-clear-slot").checked);
+
+            if (editingArchiveId) {
+                const target = state.global.archive.find(function (a) { return a.id === editingArchiveId; });
+                if (target) {
+                    target.title = title;
+                    target.client = client;
+                    target.tags = tags;
+                    target.words = words;
+                    target.finishedAt = finishedAt;
+                    target.note = note;
+                }
+                editingArchiveId = null;
+                archivingSlotId = null;
+                saveState("major");
+                document.getElementById("wb-archive-modal").classList.remove("show");
+                renderArchive();
+                showToast("已更新旧手稿记录与字数");
+                return;
+            }
 
             state.global.archive.unshift({
                 id: uid("arc"),
@@ -844,16 +1092,36 @@
                 finishedAt: finishedAt,
                 note: note
             });
-            saveState();
-            document.getElementById("wb-archive-modal").classList.remove("show");
-            renderArchive();
-            showToast("已收入「旧手稿堆」");
+
+            if (shouldClearSlot) {
+                if (state.slots.length > 1) {
+                    state.slots = state.slots.filter(function (s) { return s.id !== archivingSlotId; });
+                    state.activeSlotId = state.slots[0].id;
+                } else {
+                    const fresh = createSlot("委托 / 稿件 1");
+                    state.slots = [fresh];
+                    state.activeSlotId = fresh.id;
+                }
+                archivingSlotId = null;
+                hideTemplateConfirm();
+                saveState("major");
+                document.getElementById("wb-archive-modal").classList.remove("show");
+                renderAll();
+                showToast("已收入「旧手稿堆」并清空当前槽位（+" + fmtNum(words) + " 字）");
+            } else {
+                archivingSlotId = null;
+                saveState("major");
+                document.getElementById("wb-archive-modal").classList.remove("show");
+                renderArchive();
+                showToast("已收入「旧手稿堆」（+" + fmtNum(words) + " 字）");
+            }
         });
 
         document.getElementById("wb-deadline").addEventListener("change", function (e) {
             const slot = getActiveSlot();
             slot.deadline = e.target.value;
             saveState();
+            renderSlotSelector();
             renderDeadline();
             renderProgress();
         });
@@ -867,6 +1135,20 @@
                 renderStage();
                 renderProgress();
             });
+        });
+
+        // 粗修/精修快捷跳转按钮
+        document.getElementById("wb-stage-shortcut").addEventListener("click", function () {
+            const slot = getActiveSlot();
+            if (slot.stage === "rough") {
+                state.activeTab = "anchor";
+                saveState();
+                renderTabs();
+            } else if (slot.stage === "polish") {
+                state.activeTab = "style";
+                saveState();
+                renderTabs();
+            }
         });
 
         document.getElementById("wb-target-words").addEventListener("input", function (e) {
@@ -888,22 +1170,27 @@
         document.getElementById("wb-q-close").addEventListener("click", function () {
             document.getElementById("wb-quota-modal").classList.remove("show");
         });
-        ["wb-q-target", "wb-q-speed", "wb-q-days"].forEach(function (id) {
-            document.getElementById(id).addEventListener("input", updateQuotaPreview);
+        ["wb-q-target", "wb-q-speed", "wb-q-days", "wb-q-block"].forEach(function (id) {
+            const el = document.getElementById(id);
+            el.addEventListener("input", updateQuotaPreview);
+            el.addEventListener("change", updateQuotaPreview);
         });
         document.getElementById("wb-q-apply").addEventListener("click", function () {
             const slot = getActiveSlot();
             const t = Math.max(0, Number(document.getElementById("wb-q-target").value) || 0);
             const sp = Math.max(1, Number(document.getElementById("wb-q-speed").value) || 500);
             const d = Math.max(0, Number(document.getElementById("wb-q-days").value) || 0);
+            const blk = Number(document.getElementById("wb-q-block").value) || 15;
             slot.targetWords = t;
             slot.speedPer15 = sp;
             slot.planDays = d;
+            slot.blockMin = VALID_BLOCKS.includes(blk) ? blk : 15;
+            syncTimerPresetTo(slot.blockMin, true);
             saveState();
             document.getElementById("wb-target-words").value = t || "";
             renderProgress();
             document.getElementById("wb-quota-modal").classList.remove("show");
-            showToast("已应用字数配额计划");
+            showToast("已应用配额计划并同步计时器档位");
         });
 
         // 页签切换
@@ -941,7 +1228,20 @@
             });
         });
 
-        // 复制草稿
+        document.getElementById("wb-sync-draft-words").addEventListener("click", function () {
+            const slot = getActiveSlot();
+            const chars = countChars(slot.notes);
+            if (chars === 0 && (Number(slot.currentWords) || 0) > 0) {
+                showToast("草稿箱目前是空的，未覆盖已写字数");
+                return;
+            }
+            slot.currentWords = chars;
+            document.getElementById("wb-current-words").value = chars || "";
+            saveState("major");
+            renderProgress();
+            showToast("已将草稿箱字数（" + fmtNum(chars) + " 字）同步到已写字数");
+        });
+
         document.getElementById("wb-copy-draft").addEventListener("click", function () {
             const slot = getActiveSlot();
             if (!slot.notes) {
@@ -972,6 +1272,7 @@
             input.value = "";
             saveState();
             renderChecklist();
+            renderProgress();
         }
         document.getElementById("wb-check-btn").addEventListener("click", addCheckItem);
         document.getElementById("wb-check-input").addEventListener("keydown", function (e) {
@@ -1011,6 +1312,7 @@
                 slot.outline = cloneRows(tpl.rows);
                 saveState();
                 renderOutline();
+                renderProgress();
             }
         });
 
@@ -1022,6 +1324,7 @@
             hideTemplateConfirm();
             saveState();
             renderOutline();
+            renderProgress();
         });
 
         document.getElementById("wb-tpl-replace").addEventListener("click", function () {
@@ -1032,6 +1335,7 @@
             hideTemplateConfirm();
             saveState();
             renderOutline();
+            renderProgress();
         });
 
         document.getElementById("wb-tpl-cancel").addEventListener("click", hideTemplateConfirm);
@@ -1047,21 +1351,19 @@
             });
             saveState();
             renderOutline();
+            renderProgress();
         });
 
-        // 顶部常驻专注计时器
+        // 顶部常驻专注计时器（切换档位即时重算「还需工作 X 个 X 分钟」）
         document.querySelectorAll(".wb-preset-link").forEach(function (btn) {
             btn.addEventListener("click", function () {
-                stopTimer();
-                timerPresetMin = Number(btn.dataset.min) || 15;
-                timerTotalSec = timerPresetMin * 60;
-                timerRemainSec = timerTotalSec;
-                lastFinishedMinutes = timerPresetMin;
-                document.querySelectorAll(".wb-preset-link").forEach(function (b) {
-                    b.classList.toggle("active", b === btn);
-                });
+                const mins = Number(btn.dataset.min) || 15;
+                const slot = getActiveSlot();
+                slot.blockMin = mins;
+                syncTimerPresetTo(mins, false);
                 document.getElementById("wb-encourage-box").classList.remove("show");
-                updateTimerUI();
+                saveState();
+                renderProgress();
             });
         });
 
@@ -1071,17 +1373,24 @@
             } else {
                 if (timerRemainSec <= 0) timerRemainSec = timerTotalSec;
                 lastFinishedMinutes = Math.max(1, Math.round(timerTotalSec / 60));
+                timerEndTimestamp = Date.now() + timerRemainSec * 1000;
                 document.getElementById("wb-encourage-box").classList.remove("show");
                 document.getElementById("wb-timer-toggle").textContent = "暂停";
                 document.getElementById("wb-timer-display").classList.add("running");
                 updateTimerUI();
-                timerInterval = setInterval(function () {
-                    timerRemainSec -= 1;
-                    updateTimerUI();
-                    if (timerRemainSec <= 0) {
-                        onTimerFinished();
-                    }
-                }, 1000);
+                timerInterval = setInterval(syncTimerFromClock, 250);
+            }
+        });
+
+        document.addEventListener("visibilitychange", function () {
+            if (!document.hidden && timerEndTimestamp) {
+                syncTimerFromClock();
+            }
+        });
+
+        window.addEventListener("focus", function () {
+            if (timerEndTimestamp) {
+                syncTimerFromClock();
             }
         });
 
@@ -1112,7 +1421,7 @@
             }
             document.getElementById("wb-checkin-words").value = "";
             document.getElementById("wb-encourage-box").classList.remove("show");
-            saveState();
+            saveState("major");
             renderLedger();
             showToast("已记入码字手账");
         });
@@ -1155,7 +1464,7 @@
             titleEl.value = "";
             tagsEl.value = "";
             bodyEl.value = "";
-            saveState();
+            saveState("major");
             renderCards();
             showToast("已收入灵感卡片盒");
         });
@@ -1188,25 +1497,35 @@
             wEl.value = "";
             mEl.value = "";
             nEl.value = "";
-            saveState();
+            saveState("major");
             renderLedger();
             showToast("已记入今日手账");
         });
 
+        // 旧手稿堆搜索与清空
         document.getElementById("wb-archive-search").addEventListener("input", function (e) {
-            archiveSearchText = e.target.value.trim().toLowerCase();
+            archiveSearchText = e.target.value.trim();
+            renderArchive();
+        });
+        document.getElementById("wb-archive-clear-search").addEventListener("click", function () {
+            archiveSearchText = "";
+            document.getElementById("wb-archive-search").value = "";
             renderArchive();
         });
 
         // 各类导出 & 导入恢复
         document.getElementById("wb-export-slot-txt").addEventListener("click", exportCurrentSlotTxt);
-        document.getElementById("wb-export-all-js").addEventListener("click", function () {
+        function exportAllBackupJs() {
+            markBackedUp();
             downloadFile("蛾的写字台_整台备份_" + todayDateStr() + ".js", makeJsBackupContent("all", state), "text/javascript;charset=utf-8");
             showToast("已导出整台写字台 .js 备份");
-        });
+        }
+        document.getElementById("wb-export-all-js").addEventListener("click", exportAllBackupJs);
+        document.getElementById("wb-backup-remind").addEventListener("click", exportAllBackupJs);
 
         document.getElementById("wb-exp-global-txt").addEventListener("click", exportGlobalTxt);
         document.getElementById("wb-exp-global-js").addEventListener("click", function () {
+            markBackedUp();
             downloadFile("蛾的写字台_全局抽屉备份_" + todayDateStr() + ".js", makeJsBackupContent("global", state.global), "text/javascript;charset=utf-8");
             showToast("已导出全局抽屉 .js 备份");
         });
@@ -1267,6 +1586,7 @@
         document.getElementById("wb-q-target").value = slot.targetWords || "";
         document.getElementById("wb-q-speed").value = slot.speedPer15 || 500;
         document.getElementById("wb-q-days").value = slot.planDays || "";
+        document.getElementById("wb-q-block").value = String(slot.blockMin || timerPresetMin || 15);
         updateQuotaPreview();
         document.getElementById("wb-quota-modal").classList.add("show");
     }
@@ -1276,6 +1596,7 @@
         const target = Math.max(0, Number(document.getElementById("wb-q-target").value) || 0);
         const speed15 = Math.max(1, Number(document.getElementById("wb-q-speed").value) || 500);
         const inputDays = Math.max(0, Number(document.getElementById("wb-q-days").value) || 0);
+        const blockMin = Number(document.getElementById("wb-q-block").value) || 15;
         const days = inputDays > 0 ? inputDays : (calcDaysToDeadline(slot.deadline) || 1);
         const current = Math.max(0, Number(slot.currentWords) || 0);
         const remain = Math.max(0, target - current);
@@ -1286,29 +1607,72 @@
             return;
         }
         if (remain <= 0) {
-            el.textContent = "字数已达标！现在可以安心进入粗修或精修阶段啦。";
+            el.textContent = "字数已达标！现在可以安心切到「粗修」或「精修」阶段啦。";
             return;
         }
-        const totalHours = ((remain / speed15) * 0.25).toFixed(1);
+        const speedPerMin = speed15 / 15;
+        const wordsPerBlock = Math.max(1, speedPerMin * blockMin);
+        const totalHours = (remain / (speedPerMin * 60)).toFixed(1);
         const dailyWords = Math.ceil(remain / days);
-        const dailyBlocks = Math.max(1, Math.ceil(dailyWords / speed15));
-        const dailyMins = Math.ceil((dailyWords / speed15) * 15);
+        const dailyMins = Math.ceil(dailyWords / speedPerMin);
+        const dailyBlocks = Math.max(1, Math.ceil(dailyWords / wordsPerBlock));
         el.textContent =
-            "按你的速度，写完剩余 " + remain + " 字大约还需要 " + totalHours + " 小时。\n" +
-            "分 " + days + " 天完成的话，每天只需写 " + dailyWords + " 字（约 " + dailyMins + " 分钟，相当于 " + dailyBlocks + " 个 15 分钟专注）。";
+            "按你的速度（约 " + Math.round(speedPerMin * 60) + " 字/小时），写完剩余 " + fmtNum(remain) + " 字大约还需要 " + totalHours + " 小时。\n" +
+            "分 " + days + " 天完成的话，每天只需写 " + fmtNum(dailyWords) + " 字（约 " + dailyMins + " 分钟，还需要工作 " + dailyBlocks + " 个 " + blockMin + " 分钟）。";
     }
 
-    function openArchiveModal(fromSlot, slot) {
-        document.getElementById("wb-arc-modal-title").textContent = fromSlot ? "完稿归档" : "手动补录旧手稿";
-        document.getElementById("wb-arc-confirm-msg").textContent = fromSlot
-            ? ("确定将「" + slot.title + "」标记为完稿并收入旧手稿堆吗？（可在全局抽屉随时翻看）")
-            : "补录以前写完的委托或作品，记下老板名、CP 与字数方便以后翻看。";
-        document.getElementById("wb-arc-title").value = fromSlot ? slot.title : "";
-        document.getElementById("wb-arc-client").value = "";
-        document.getElementById("wb-arc-tags").value = "";
-        document.getElementById("wb-arc-words").value = fromSlot ? (slot.currentWords || slot.targetWords || "") : "";
-        document.getElementById("wb-arc-date").value = todayDateStr();
-        document.getElementById("wb-arc-note").value = "";
+    function openArchiveModal(mode, payload) {
+        const titleEl = document.getElementById("wb-arc-modal-title");
+        const msgEl = document.getElementById("wb-arc-confirm-msg");
+        const btnEl = document.getElementById("wb-arc-confirm");
+        const clearWrap = document.getElementById("wb-arc-clear-wrap");
+        const clearCb = document.getElementById("wb-arc-clear-slot");
+        clearCb.checked = false;
+
+        if (mode === "edit" && payload) {
+            editingArchiveId = payload.id;
+            archivingSlotId = null;
+            clearWrap.classList.add("hidden");
+            titleEl.textContent = "编辑旧手稿记录";
+            msgEl.textContent = "可随时修正完稿字数、委托人或 CP 标签，总字数会自动重新统计。";
+            btnEl.textContent = "保存修改";
+            document.getElementById("wb-arc-title").value = payload.title || "";
+            document.getElementById("wb-arc-client").value = payload.client || "";
+            document.getElementById("wb-arc-tags").value = (payload.tags || []).join(" ");
+            document.getElementById("wb-arc-words").value = payload.words || "";
+            document.getElementById("wb-arc-date").value = payload.finishedAt || todayDateStr();
+            document.getElementById("wb-arc-note").value = payload.note || "";
+        } else if (mode === "slot" && payload) {
+            editingArchiveId = null;
+            archivingSlotId = payload.id;
+            clearWrap.classList.remove("hidden");
+            titleEl.textContent = "完稿归档";
+            const draftLen = countChars(payload.notes);
+            const autoWords = payload.currentWords || draftLen || payload.targetWords || "";
+            const srcHint = payload.currentWords ? "已自动填入当前「已写字数」，提交前可手动核对最终交付字数。"
+                : (draftLen ? "已自动填入大草稿箱字数，提交前可修改为最终交付字数。" : "请填写最终交付字数，将自动计入旧手稿堆总字数。");
+            msgEl.textContent = "将「" + payload.title + "」收入旧手稿堆。" + srcHint;
+            btnEl.textContent = "确认收入旧手稿堆";
+            document.getElementById("wb-arc-title").value = payload.title || "";
+            document.getElementById("wb-arc-client").value = "";
+            document.getElementById("wb-arc-tags").value = "";
+            document.getElementById("wb-arc-words").value = autoWords;
+            document.getElementById("wb-arc-date").value = todayDateStr();
+            document.getElementById("wb-arc-note").value = "";
+        } else {
+            editingArchiveId = null;
+            archivingSlotId = null;
+            clearWrap.classList.add("hidden");
+            titleEl.textContent = "手动补录旧手稿";
+            msgEl.textContent = "补录以前写完的委托或作品，记下老板名、CP 与最终字数，方便搜索统计总字数。";
+            btnEl.textContent = "确认收入旧手稿堆";
+            document.getElementById("wb-arc-title").value = "";
+            document.getElementById("wb-arc-client").value = "";
+            document.getElementById("wb-arc-tags").value = "";
+            document.getElementById("wb-arc-words").value = "";
+            document.getElementById("wb-arc-date").value = todayDateStr();
+            document.getElementById("wb-arc-note").value = "";
+        }
         document.getElementById("wb-archive-modal").classList.add("show");
     }
 
@@ -1394,7 +1758,7 @@
 
         pendingImportPayload = null;
         document.getElementById("wb-import-modal").classList.remove("show");
-        saveState();
+        markBackedUp();
         renderAll();
         showToast(replaceMode ? "已覆盖恢复备份数据" : "已将备份内容合并补充");
     }
@@ -1419,7 +1783,21 @@
         if (box) box.classList.remove("show");
     }
 
+    function syncTimerFromClock() {
+        if (!timerEndTimestamp) return;
+        const remainMs = timerEndTimestamp - Date.now();
+        timerRemainSec = Math.max(0, Math.ceil(remainMs / 1000));
+        updateTimerUI();
+        if (remainMs <= 0) {
+            onTimerFinished();
+        }
+    }
+
     function stopTimer() {
+        if (timerEndTimestamp) {
+            timerRemainSec = Math.max(0, Math.ceil((timerEndTimestamp - Date.now()) / 1000));
+            timerEndTimestamp = null;
+        }
         if (timerInterval) {
             clearInterval(timerInterval);
             timerInterval = null;
@@ -1462,13 +1840,14 @@
 
     // ==================== 渲染函数 ====================
     function renderAll() {
+        const slot = getActiveSlot();
+        syncTimerPresetTo(slot.blockMin || 15, true);
         renderSlotSelector();
         renderDeadline();
         renderStage();
         renderProgress();
         renderTabs();
         renderSubTabs();
-        const slot = getActiveSlot();
         document.getElementById("wb-target-words").value = slot.targetWords || "";
         document.getElementById("wb-current-words").value = slot.currentWords || "";
         document.getElementById("wb-core").value = slot.coreConcept || "";
@@ -1485,6 +1864,7 @@
         renderCards();
         renderLedger();
         renderArchive();
+        renderBackupReminder();
     }
 
     function renderSlotSelector() {
@@ -1493,7 +1873,7 @@
         state.slots.forEach(function (s) {
             const opt = document.createElement("option");
             opt.value = s.id;
-            opt.textContent = s.title;
+            opt.textContent = s.title + calcDeadlineShortSuffix(s.deadline);
             if (s.id === state.activeSlotId) opt.selected = true;
             sel.appendChild(opt);
         });
@@ -1521,45 +1901,161 @@
         document.getElementById("wb-stage-hint").textContent = info.hint;
     }
 
+    // 核心升级：按 草稿 / 粗修 / 精修 三阶段给出差异化进度条与行动反馈
     function renderProgress() {
         const slot = getActiveSlot();
-        const target = Math.max(0, Number(slot.targetWords) || 0);
-        const current = Math.max(0, Number(slot.currentWords) || 0);
+        const stage = slot.stage || "draft";
+        const m = calcWorkloadMetrics(slot);
+
         const fill = document.getElementById("wb-progress-fill");
         const textEl = document.getElementById("wb-progress-text");
         const quotaEl = document.getElementById("wb-quota-text");
+        const timerPlanEl = document.getElementById("wb-timer-plan");
+        const stagePanel = document.getElementById("wb-stage-panel");
 
-        if (target <= 0) {
-            fill.style.width = "0%";
-            fill.classList.remove("done");
-            textEl.textContent = "尚未设定目标字数";
-            quotaEl.textContent = "";
+        quotaEl.className = "wb-quota-readout";
+
+        // ---- 阶段 1：草稿模式（字数推进 + 专注块配额反馈） ----
+        if (stage === "draft") {
+            stagePanel.classList.remove("show");
+
+            if (m.target <= 0) {
+                fill.style.width = "0%";
+                fill.classList.remove("done");
+                textEl.textContent = "尚未设定目标字数";
+                quotaEl.textContent = "";
+                timerPlanEl.textContent = "";
+                return;
+            }
+
+            const pct = Math.min(100, Math.round((m.current / m.target) * 100));
+            const draftCushion = Math.ceil(m.target * 1.1);
+            fill.style.width = pct + "%";
+            fill.classList.toggle("done", m.remain === 0);
+
+            if (m.remain === 0) {
+                textEl.textContent = "草稿字数已达标！（110% 冗余参考线：" + fmtNum(draftCushion) + " 字）";
+                quotaEl.className = "wb-quota-readout ok";
+                quotaEl.textContent = "字数足够，随时可切到「粗修」开始修逻辑";
+                timerPlanEl.textContent = "";
+                return;
+            }
+
+            textEl.textContent = "草稿进度 " + pct + "%（还差 " + fmtNum(m.remain) + " 字）";
+
+            if (m.urgent24h) {
+                quotaEl.textContent = "冲刺：还差 " + fmtNum(m.remain) + " 字（还需要工作 " + m.dailyBlocks + " 个 " + m.blockMin + " 分钟）";
+                timerPlanEl.textContent = "冲刺配额：还需 " + m.dailyBlocks + " × " + m.blockMin + "m 专注";
+            } else if (m.days > 0) {
+                quotaEl.textContent = "今日需写 " + fmtNum(m.dailyWords) + " 字（还需要工作 " + m.dailyBlocks + " 个 " + m.blockMin + " 分钟）";
+                timerPlanEl.textContent = "今日计划：还需 " + m.dailyBlocks + " × " + m.blockMin + "m（" + fmtNum(m.dailyWords) + "字）";
+            } else {
+                quotaEl.textContent = "按当前时速，写完还需工作 " + m.totalBlocks + " 个 " + m.blockMin + " 分钟";
+                timerPlanEl.textContent = "总计约需 " + m.totalBlocks + " × " + m.blockMin + "m 专注";
+            }
             return;
         }
-        const pct = Math.min(100, Math.round((current / target) * 100));
-        const remain = Math.max(0, target - current);
+
+        // ---- 阶段 2 & 3：粗修 / 精修模式（工作流核验进度 + 字数诊断） ----
+        const isRough = stage === "rough";
+        const items = isRough ? ROUGH_CHECK_ITEMS : POLISH_CHECK_ITEMS;
+        const checks = isRough ? slot.roughChecks : slot.polishChecks;
+        const doneCount = checks.filter(Boolean).length;
+        const pct = Math.round((doneCount / items.length) * 100);
+
         fill.style.width = pct + "%";
-        fill.classList.toggle("done", remain === 0);
+        fill.classList.toggle("done", doneCount === items.length);
 
-        if (remain === 0) {
-            const draftSug = slot.stage === "draft" ? ("（草稿 110% 参考线：" + Math.ceil(target * 1.1) + " 字）") : "";
-            textEl.textContent = "字数已达标！" + draftSug;
-            quotaEl.textContent = "";
-            return;
+        const stageLabel = isRough ? "粗修核验" : "精修终审";
+        textEl.textContent = stageLabel + " " + doneCount + " / " + items.length + " 项（" + pct + "%）";
+
+        // 计时器下方提示当前修稿状态，不再拿字数压人
+        if (doneCount === items.length) {
+            timerPlanEl.textContent = "";
+        } else {
+            timerPlanEl.textContent = stageLabel + "中：剩 " + (items.length - doneCount) + " 项待核验";
         }
 
-        textEl.textContent = "已完成 " + pct + "%（还差 " + remain + " 字）";
-        const deadlineDate = parseDeadlineDate(slot.deadline);
-        const days = slot.planDays > 0 ? slot.planDays : calcDaysToDeadline(slot.deadline);
-
-        if (deadlineDate && (deadlineDate.getTime() - Date.now() <= 24 * 60 * 60 * 1000)) {
-            quotaEl.textContent = "还差 " + remain + " 字完稿，请全力冲刺。";
-        } else if (days > 0) {
-            const daily = Math.ceil(remain / days);
-            quotaEl.textContent = "根据计划，今天还需要写 " + daily + " 字就能下班。";
+        // 右侧反馈条：根据字数偏差给出符合该阶段的实操诊断
+        if (doneCount === items.length) {
+            quotaEl.className = "wb-quota-readout ok";
+            quotaEl.textContent = isRough
+                ? "粗修全部核验通过！可切到「精修」打磨文风。"
+                : "精修全部通过！可点顶部「完稿归档」收官啦。";
+        } else if (m.target > 0) {
+            const diff = m.current - m.target;
+            if (isRough) {
+                if (diff > 0) {
+                    quotaEl.className = "wb-quota-readout ok";
+                    quotaEl.textContent = "当前超目标 +" + fmtNum(diff) + " 字，粗修可放心大刀删冗余";
+                } else if (diff === 0) {
+                    quotaEl.className = "wb-quota-readout ok";
+                    quotaEl.textContent = "字数刚好达标，粗修请盯紧逻辑与 OOC 红线";
+                } else {
+                    quotaEl.className = "wb-quota-readout warn";
+                    quotaEl.textContent = "距目标还差 " + fmtNum(Math.abs(diff)) + " 字，粗修顺手补足情节";
+                }
+            } else {
+                const ratio = m.current / m.target;
+                if (ratio > 1.1) {
+                    const trimSug = Math.max(50, Math.round(m.current * 0.1));
+                    quotaEl.className = "wb-quota-readout warn";
+                    quotaEl.textContent = "比目标多 " + fmtNum(diff) + " 字，可按减 10% 法则精简约 " + fmtNum(trimSug) + " 字";
+                } else if (ratio >= 0.95) {
+                    quotaEl.className = "wb-quota-readout ok";
+                    quotaEl.textContent = "当前 " + fmtNum(m.current) + " 字，已落入理想交付区间";
+                } else {
+                    quotaEl.className = "wb-quota-readout warn";
+                    quotaEl.textContent = "比目标少 " + fmtNum(Math.abs(diff)) + " 字，精修时可适当扩写重要描写";
+                }
+            }
         } else {
             quotaEl.textContent = "";
         }
+
+        // 渲染专属核验面板
+        stagePanel.classList.add("show");
+        const summaryEl = document.getElementById("wb-stage-panel-summary");
+        const shortcutBtn = document.getElementById("wb-stage-shortcut");
+
+        if (isRough) {
+            const clTotal = slot.checklist.length;
+            const clDone = slot.checklist.filter(function (c) { return c.done; }).length;
+            const olTotal = slot.outline.length;
+            const olDone = slot.outline.filter(function (r) { return r.done; }).length;
+            summaryEl.textContent =
+                "粗修联动看板 · 待写清单 " + clDone + "/" + clTotal + " 项 · 大纲场次 " + olDone + "/" + olTotal + " 场";
+            shortcutBtn.textContent = "→ 核对雷点与清单";
+        } else {
+            const hasStyleRef = !!(slot.styleRef && slot.styleRef.trim());
+            summaryEl.textContent = hasStyleRef
+                ? "精修终审看板 · 已备有「文风基准段落」，建议先读两遍再改稿"
+                : "精修终审看板 · 还没填文风基准段落，可去「文风 / 词库」贴一段校准语感";
+            shortcutBtn.textContent = "→ 查看文风基准";
+        }
+
+        const listEl = document.getElementById("wb-stage-checklist");
+        listEl.innerHTML = "";
+        items.forEach(function (labelText, idx) {
+            const label = document.createElement("label");
+            label.className = "wb-stage-chk-item" + (checks[idx] ? " done" : "");
+
+            const cb = document.createElement("input");
+            cb.type = "checkbox";
+            cb.checked = !!checks[idx];
+            cb.addEventListener("change", function () {
+                checks[idx] = cb.checked;
+                saveState();
+                renderProgress();
+            });
+
+            const sp = document.createElement("span");
+            sp.textContent = labelText;
+
+            label.appendChild(cb);
+            label.appendChild(sp);
+            listEl.appendChild(label);
+        });
     }
 
     function renderTabs() {
@@ -1582,7 +2078,7 @@
 
     function updateCharCount() {
         const slot = getActiveSlot();
-        document.getElementById("wb-char-count").textContent = countChars(slot.notes) + " 字";
+        document.getElementById("wb-char-count").textContent = fmtNum(countChars(slot.notes)) + " 字";
     }
 
     function renderLampBar() {
@@ -1614,6 +2110,7 @@
                 item.done = cb.checked;
                 saveState();
                 renderChecklist();
+                renderProgress();
             });
 
             const span = document.createElement("span");
@@ -1628,6 +2125,7 @@
                 slot.checklist.splice(idx, 1);
                 saveState();
                 renderChecklist();
+                renderProgress();
             });
 
             row.appendChild(cb);
@@ -1759,6 +2257,7 @@
                 rowData.done = cb.checked;
                 card.classList.toggle("done", rowData.done);
                 saveState();
+                renderProgress();
             });
 
             const beatInput = document.createElement("input");
@@ -1793,6 +2292,7 @@
                 slot.outline.splice(idx, 1);
                 saveState();
                 renderOutline();
+                renderProgress();
             });
 
             top.appendChild(cb);
@@ -1995,9 +2495,9 @@
         });
 
         document.getElementById("wb-stat-time").textContent = Math.floor(totalMins / 60) + "h " + (totalMins % 60) + "m";
-        document.getElementById("wb-stat-words").textContent = totalWords + " 字";
+        document.getElementById("wb-stat-words").textContent = fmtNum(totalWords) + " 字";
         document.getElementById("wb-stat-speed").textContent = timedMins > 0
-            ? ("约 " + Math.round((timedWords / timedMins) * 60) + " 字/时")
+            ? ("约 " + fmtNum(Math.round((timedWords / timedMins) * 60)) + " 字/时")
             : "-- 字/时";
 
         const listEl = document.getElementById("wb-ledger-list");
@@ -2019,7 +2519,7 @@
 
             const top = document.createElement("div");
             const parts = [item.date];
-            if (item.words > 0) parts.push("+" + item.words + " 字");
+            if (item.words > 0) parts.push("+" + fmtNum(item.words) + " 字");
             if (item.minutes > 0) parts.push(item.minutes + " 分钟");
             top.style.fontFamily = "var(--font-mono)";
             top.textContent = parts.join(" · ");
@@ -2047,17 +2547,34 @@
         });
     }
 
+    // 旧手稿堆：全馆总字数 + 搜索结果实时自动合计总字数 + 支持单条编辑
     function renderArchive() {
         const archive = state.global.archive;
         const totalWords = archive.reduce(function (acc, a) { return acc + (Number(a.words) || 0); }, 0);
-        document.getElementById("wb-archive-stats").textContent =
-            "累计完稿 " + archive.length + " 篇 ｜ 合计 " + totalWords + " 字";
+
+        document.getElementById("wb-arc-total-count").textContent = archive.length + " 篇";
+        document.getElementById("wb-arc-total-words").textContent = fmtNum(totalWords) + " 字";
+
+        const rawQuery = archiveSearchText.trim();
+        const terms = rawQuery ? rawQuery.toLowerCase().split(/\s+/).filter(Boolean) : [];
 
         const filtered = archive.filter(function (a) {
-            if (!archiveSearchText) return true;
+            if (!terms.length) return true;
             const hay = (a.title + " " + a.client + " " + (a.tags || []).join(" ") + " " + a.note + " " + a.finishedAt).toLowerCase();
-            return hay.includes(archiveSearchText);
+            return terms.every(function (t) { return hay.includes(t); });
         });
+
+        const sumBox = document.getElementById("wb-archive-search-sum");
+        const sumText = document.getElementById("wb-archive-search-sum-text");
+        if (terms.length) {
+            const filteredWords = filtered.reduce(function (acc, a) { return acc + (Number(a.words) || 0); }, 0);
+            const share = totalWords > 0 ? Math.round((filteredWords / totalWords) * 100) : 0;
+            sumText.textContent =
+                "检索「" + rawQuery + "」命中 " + filtered.length + " 篇 ｜ 合计 " + fmtNum(filteredWords) + " 字（占总字数 " + share + "%）";
+            sumBox.classList.add("show");
+        } else {
+            sumBox.classList.remove("show");
+        }
 
         const listEl = document.getElementById("wb-archive-list");
         listEl.innerHTML = "";
@@ -2079,18 +2596,39 @@
             main.className = "wb-record-main";
 
             const title = document.createElement("div");
-            title.innerHTML = "<strong>" + escapeHtml(a.title) + "</strong> · <span style='font-family:var(--font-mono);'>" + (a.words || 0) + " 字</span>";
+            title.innerHTML = "<strong>" + escapeHtml(a.title) + "</strong> · <span style='font-family:var(--font-mono);'>" + fmtNum(a.words || 0) + " 字</span>";
 
             const meta = document.createElement("div");
             meta.className = "wb-archive-meta";
             const mParts = [];
             if (a.finishedAt) mParts.push(a.finishedAt);
             if (a.client) mParts.push("委托人:" + a.client);
-            if (a.tags && a.tags.length) mParts.push(a.tags.map(function (t) { return "#" + t; }).join(" "));
             meta.textContent = mParts.join(" · ");
 
             main.appendChild(title);
             if (mParts.length) main.appendChild(meta);
+
+            // 可点击的 CP/标签胶囊（点一下直接按该标签筛选并合计总字数）
+            if (a.tags && a.tags.length) {
+                const tagsWrap = document.createElement("div");
+                tagsWrap.className = "wb-tag-bar";
+                tagsWrap.style.marginTop = "2px";
+                a.tags.forEach(function (t) {
+                    const pill = document.createElement("button");
+                    pill.type = "button";
+                    pill.className = "wb-tag-pill";
+                    pill.textContent = "#" + t;
+                    pill.title = "点击统计该标签/CP的全部字数";
+                    pill.addEventListener("click", function () {
+                        archiveSearchText = t;
+                        document.getElementById("wb-archive-search").value = t;
+                        renderArchive();
+                    });
+                    tagsWrap.appendChild(pill);
+                });
+                main.appendChild(tagsWrap);
+            }
+
             if (a.note) {
                 const noteEl = document.createElement("div");
                 noteEl.className = "wb-hint";
@@ -2098,19 +2636,33 @@
                 main.appendChild(noteEl);
             }
 
-            const del = document.createElement("button");
-            del.type = "button";
-            del.className = "wb-link-btn danger";
-            del.textContent = "删除记录";
-            del.addEventListener("click", function () {
+            const actions = document.createElement("div");
+            actions.className = "wb-record-actions";
+
+            const editBtn = document.createElement("button");
+            editBtn.type = "button";
+            editBtn.className = "wb-link-btn";
+            editBtn.textContent = "编辑";
+            editBtn.addEventListener("click", function () {
+                openArchiveModal("edit", a);
+            });
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "wb-link-btn danger";
+            delBtn.textContent = "删除";
+            delBtn.addEventListener("click", function () {
                 if (!confirm("确定从旧手稿堆删除「" + a.title + "」吗？")) return;
                 state.global.archive = state.global.archive.filter(function (x) { return x.id !== a.id; });
                 saveState();
                 renderArchive();
             });
 
+            actions.appendChild(editBtn);
+            actions.appendChild(delBtn);
+
             row.appendChild(main);
-            row.appendChild(del);
+            row.appendChild(actions);
             listEl.appendChild(row);
         });
     }

@@ -1,5 +1,6 @@
 /* =====================================================================
-   《蛾的写字台 / The Secrétaire of Dustymoth》v2.5 工作台引擎（workbench.js）
+   《蛾的写字台 / The Secrétaire of Dustymoth》v2.6 工作台引擎（workbench.js）
+   v2.6 更新：备份导出全面改为标准 .json（消除浏览器脚本安全警告），导入同时兼容 .json 与旧版 .js
    v2.4 返修更新：
    1. 字数分配与计时器联动：主页与计时器下方实时显示「还需要工作 X 个 X 分钟」
       （支持在弹窗或计时器档位 5m/10m/15m/25m 随时切换并即时重算）
@@ -533,7 +534,7 @@
         return String(name || "moth_backup").replace(/[\\/:*?"<>|]/g, "_");
     }
 
-    function makeJsBackupContent(scope, dataObj) {
+    function makeJsonBackupContent(scope, dataObj) {
         const payload = {
             app: "the_secretaire_of_dustymoth",
             version: 2,
@@ -541,19 +542,24 @@
             exportedAt: nowDateTimeStr(),
             data: dataObj
         };
-        return "/* 蛾的写字台 · 数据备份文件（可在网页内点击“导入恢复”直接还原） */\n" +
-            "window.__MOTH_SECRETAIRE_BACKUP__ = " +
-            JSON.stringify(payload, null, 2) + ";\n";
+        return JSON.stringify(payload, null, 2) + "\n";
     }
 
     function parseBackupText(rawText) {
-        const text = String(rawText || "").trim();
-        const firstBrace = text.indexOf("{");
-        const lastBrace = text.lastIndexOf("}");
-        if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
-            throw new Error("未在文件中找到有效的备份数据结构");
+        const text = String(rawText || "").replace(/^\uFEFF/, "").trim();
+        let parsed = null;
+        try {
+            // 优先按标准 .json 解析
+            parsed = JSON.parse(text);
+        } catch (e) {
+            // 兼容旧版 .js 备份文件（提取最外层花括号中的 JSON 数据）
+            const firstBrace = text.indexOf("{");
+            const lastBrace = text.lastIndexOf("}");
+            if (firstBrace === -1 || lastBrace === -1 || lastBrace <= firstBrace) {
+                throw new Error("未在文件中找到有效的备份数据结构");
+            }
+            parsed = JSON.parse(text.slice(firstBrace, lastBrace + 1));
         }
-        const parsed = JSON.parse(text.slice(firstBrace, lastBrace + 1));
         if (!parsed || typeof parsed !== "object") {
             throw new Error("备份格式无效");
         }
@@ -792,7 +798,7 @@
             '      </div>' +
             '      <div class="wb-row">' +
             '        <button type="button" class="wb-link-btn" id="wb-exp-global-txt">导出全部(.txt)</button>' +
-            '        <button type="button" class="wb-link-btn" id="wb-exp-global-js">备份全部(.js)</button>' +
+            '        <button type="button" class="wb-link-btn" id="wb-exp-global-js">备份全部(.json)</button>' +
             '        <button type="button" class="wb-link-btn accent" id="wb-imp-global-js">导入恢复</button>' +
             '      </div>' +
             '    </div>' +
@@ -804,7 +810,7 @@
             '          <span class="wb-sec-title">收入新卡片</span>' +
             '          <div class="wb-row">' +
             '            <button type="button" class="wb-link-btn" id="wb-exp-cards-txt">单导(.txt)</button>' +
-            '            <button type="button" class="wb-link-btn" id="wb-exp-cards-js">单导(.js)</button>' +
+            '            <button type="button" class="wb-link-btn" id="wb-exp-cards-js">单导(.json)</button>' +
             '          </div>' +
             '        </div>' +
             '        <div class="wb-hint">存下你的灵感并打上标签，没有头绪时请来翻找你为自己积累的知识。</div>' +
@@ -828,7 +834,7 @@
             '        <span class="wb-sec-title">数据总览</span>' +
             '        <div class="wb-row">' +
             '          <button type="button" class="wb-link-btn" id="wb-exp-ledger-txt">单导(.txt)</button>' +
-            '          <button type="button" class="wb-link-btn" id="wb-exp-ledger-js">单导(.js)</button>' +
+            '          <button type="button" class="wb-link-btn" id="wb-exp-ledger-js">单导(.json)</button>' +
             '        </div>' +
             '      </div>' +
             '      <div class="wb-stats-strip">' +
@@ -856,7 +862,7 @@
             '        <span class="wb-sec-title">旧手稿堆 · 创作总览</span>' +
             '        <div class="wb-row">' +
             '          <button type="button" class="wb-link-btn" id="wb-exp-archive-txt">单导(.txt)</button>' +
-            '          <button type="button" class="wb-link-btn" id="wb-exp-archive-js">单导(.js)</button>' +
+            '          <button type="button" class="wb-link-btn" id="wb-exp-archive-js">单导(.json)</button>' +
             '        </div>' +
             '      </div>' +
             '      <div class="wb-stats-strip cols-2">' +
@@ -880,11 +886,11 @@
             '  <div class="wb-footer">' +
             '    <div class="wb-footer-left">' +
             '      <span id="wb-save-status">本地缓存已就绪</span>' +
-            '      <button type="button" id="wb-backup-remind" class="wb-backup-remind" title="点击立即导出整台 .js 备份，防止清缓存丢失数据"></button>' +
+            '      <button type="button" id="wb-backup-remind" class="wb-backup-remind" title="点击立即导出整台 .json 备份，防止清缓存丢失数据"></button>' +
             '    </div>' +
             '    <div class="wb-footer-actions">' +
             '      <button type="button" class="wb-link-btn" id="wb-export-slot-txt">导出本稿(.txt)</button>' +
-            '      <button type="button" class="wb-link-btn" id="wb-export-all-js">整台备份(.js)</button>' +
+            '      <button type="button" class="wb-link-btn" id="wb-export-all-js">整台备份(.json)</button>' +
             '      <button type="button" class="wb-link-btn accent" id="wb-import-any-js">导入恢复</button>' +
             '    </div>' +
             '  </div>' +
@@ -898,7 +904,7 @@
         const fileInput = document.createElement("input");
         fileInput.type = "file";
         fileInput.id = "wb-file-import";
-        fileInput.accept = ".js,.json,text/javascript,application/json";
+        fileInput.accept = ".json,.js,application/json,text/javascript";
         fileInput.style.display = "none";
         document.body.appendChild(fileInput);
 
@@ -1515,37 +1521,37 @@
 
         // 各类导出 & 导入恢复
         document.getElementById("wb-export-slot-txt").addEventListener("click", exportCurrentSlotTxt);
-        function exportAllBackupJs() {
+        function exportAllBackupJson() {
             markBackedUp();
-            downloadFile("蛾的写字台_整台备份_" + todayDateStr() + ".js", makeJsBackupContent("all", state), "text/javascript;charset=utf-8");
-            showToast("已导出整台写字台 .js 备份");
+            downloadFile("蛾的写字台_整台备份_" + todayDateStr() + ".json", makeJsonBackupContent("all", state), "application/json;charset=utf-8");
+            showToast("已导出整台写字台 .json 备份");
         }
-        document.getElementById("wb-export-all-js").addEventListener("click", exportAllBackupJs);
-        document.getElementById("wb-backup-remind").addEventListener("click", exportAllBackupJs);
+        document.getElementById("wb-export-all-js").addEventListener("click", exportAllBackupJson);
+        document.getElementById("wb-backup-remind").addEventListener("click", exportAllBackupJson);
 
         document.getElementById("wb-exp-global-txt").addEventListener("click", exportGlobalTxt);
         document.getElementById("wb-exp-global-js").addEventListener("click", function () {
             markBackedUp();
-            downloadFile("蛾的写字台_全局抽屉备份_" + todayDateStr() + ".js", makeJsBackupContent("global", state.global), "text/javascript;charset=utf-8");
-            showToast("已导出全局抽屉 .js 备份");
+            downloadFile("蛾的写字台_全局抽屉备份_" + todayDateStr() + ".json", makeJsonBackupContent("global", state.global), "application/json;charset=utf-8");
+            showToast("已导出全局抽屉 .json 备份");
         });
 
         document.getElementById("wb-exp-cards-txt").addEventListener("click", exportCardsTxt);
         document.getElementById("wb-exp-cards-js").addEventListener("click", function () {
-            downloadFile("蛾的写字台_灵感卡片盒_" + todayDateStr() + ".js", makeJsBackupContent("cards", { cards: state.global.cards }), "text/javascript;charset=utf-8");
-            showToast("已导出灵感卡片盒 .js");
+            downloadFile("蛾的写字台_灵感卡片盒_" + todayDateStr() + ".json", makeJsonBackupContent("cards", { cards: state.global.cards }), "application/json;charset=utf-8");
+            showToast("已导出灵感卡片盒 .json");
         });
 
         document.getElementById("wb-exp-ledger-txt").addEventListener("click", exportLedgerTxt);
         document.getElementById("wb-exp-ledger-js").addEventListener("click", function () {
-            downloadFile("蛾的写字台_码字手账_" + todayDateStr() + ".js", makeJsBackupContent("ledger", { ledger: state.global.ledger, stats: state.global.stats }), "text/javascript;charset=utf-8");
-            showToast("已导出码字手账 .js");
+            downloadFile("蛾的写字台_码字手账_" + todayDateStr() + ".json", makeJsonBackupContent("ledger", { ledger: state.global.ledger, stats: state.global.stats }), "application/json;charset=utf-8");
+            showToast("已导出码字手账 .json");
         });
 
         document.getElementById("wb-exp-archive-txt").addEventListener("click", exportArchiveTxt);
         document.getElementById("wb-exp-archive-js").addEventListener("click", function () {
-            downloadFile("蛾的写字台_旧手稿堆_" + todayDateStr() + ".js", makeJsBackupContent("archive", { archive: state.global.archive }), "text/javascript;charset=utf-8");
-            showToast("已导出旧手稿堆 .js");
+            downloadFile("蛾的写字台_旧手稿堆_" + todayDateStr() + ".json", makeJsonBackupContent("archive", { archive: state.global.archive }), "application/json;charset=utf-8");
+            showToast("已导出旧手稿堆 .json");
         });
 
         function triggerImport() {
@@ -1566,7 +1572,7 @@
                     pendingImportPayload = parsed;
                     openImportConfirmModal(parsed, file.name);
                 } catch (err) {
-                    alert("导入失败：" + err.message + "\n请确认选择的是本工具导出的 .js 或 .json 备份文件。");
+                    alert("导入失败：" + err.message + "\n请确认选择的是本工具导出的 .json（或旧版 .js）备份文件。");
                 }
             };
             reader.readAsText(file, "utf-8");

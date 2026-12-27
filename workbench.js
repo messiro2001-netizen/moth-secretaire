@@ -1,6 +1,6 @@
 /* =====================================================================
-   《蛾的写字台 / The Secrétaire of Dustymoth》v2.7 工作台引擎（workbench.js）
-   v2.7 更新：专注钟结束打卡改为「上轮总字数（自动填入）→ 现在总字数」自动求差，免开计算器
+   《蛾的写字台 / The Secrétaire of Dustymoth》v2.8 工作台引擎（workbench.js）
+   v2.8 更新：完稿归档保留槽位时，截稿区自动切换为绿色「完稿时间 XXXX」、下拉框改为 [已完稿]，并支持随时恢复进行中
    v2.4 返修更新：
    1. 字数分配与计时器联动：主页与计时器下方实时显示「还需要工作 X 个 X 分钟」
       （支持在弹窗或计时器档位 5m/10m/15m/25m 随时切换并即时重算）
@@ -108,6 +108,7 @@
             id: uid("slot"),
             title: title || "委托 / 稿件 1",
             deadline: "",
+            archivedAt: "",
             stage: "draft",
             targetWords: 0,
             currentWords: 0,
@@ -135,6 +136,7 @@
         if (raw.deadline) {
             s.deadline = raw.deadline.length === 10 ? (raw.deadline + "T23:59") : raw.deadline;
         }
+        s.archivedAt = raw.archivedAt ? String(raw.archivedAt) : "";
         s.stage = STAGE_INFO[raw.stage] ? raw.stage : "draft";
         s.targetWords = Math.max(0, Number(raw.targetWords) || 0);
         s.currentWords = Math.max(0, Number(raw.currentWords) || 0);
@@ -632,10 +634,14 @@
             '  <div class="wb-instrument-grid">' +
             '    <div class="wb-inst-cell">' +
             '      <div class="wb-inst-top">' +
-            '        <span class="wb-kicker">截稿时间</span>' +
+            '        <span id="wb-deadline-kicker" class="wb-kicker">截稿时间</span>' +
             '        <span id="wb-deadline-badge" class="wb-deadline-readout">点击设置截稿日</span>' +
             '      </div>' +
             '      <input type="datetime-local" id="wb-deadline" class="wb-date-input">' +
+            '      <div id="wb-archived-bar" class="wb-row" style="display:none;justify-content:space-between;">' +
+            '        <span id="wb-archived-orig-ddl" class="wb-hint" style="font-family:var(--font-mono);"></span>' +
+            '        <button type="button" class="wb-link-btn" id="wb-unarchive-slot">恢复进行中</button>' +
+            '      </div>' +
             '    </div>' +
             '    <div class="wb-inst-cell wb-inst-timer">' +
             '      <div class="wb-timer-main">' +
@@ -1120,9 +1126,25 @@
                 renderAll();
                 showToast("已收入「旧手稿堆」并清空当前槽位（+" + fmtNum(words) + " 字）");
             } else {
+                if (archivingSlotId) {
+                    const keptSlot = state.slots.find(function (s) { return s.id === archivingSlotId; });
+                    if (keptSlot) {
+                        if (finishedAt === todayDateStr()) {
+                            const nowD = new Date();
+                            const hh = String(nowD.getHours()).padStart(2, "0");
+                            const mm = String(nowD.getMinutes()).padStart(2, "0");
+                            keptSlot.archivedAt = finishedAt + " " + hh + ":" + mm;
+                        } else {
+                            keptSlot.archivedAt = finishedAt;
+                        }
+                    }
+                }
                 archivingSlotId = null;
                 saveState("major");
                 document.getElementById("wb-archive-modal").classList.remove("show");
+                renderSlotSelector();
+                renderDeadline();
+                renderProgress();
                 renderArchive();
                 showToast("已收入「旧手稿堆」（+" + fmtNum(words) + " 字）");
             }
@@ -1131,10 +1153,21 @@
         document.getElementById("wb-deadline").addEventListener("change", function (e) {
             const slot = getActiveSlot();
             slot.deadline = e.target.value;
+            if (slot.archivedAt) slot.archivedAt = "";
             saveState();
             renderSlotSelector();
             renderDeadline();
             renderProgress();
+        });
+
+        document.getElementById("wb-unarchive-slot").addEventListener("click", function () {
+            const slot = getActiveSlot();
+            slot.archivedAt = "";
+            saveState();
+            renderSlotSelector();
+            renderDeadline();
+            renderProgress();
+            showToast("已恢复为进行中状态");
         });
 
         // 三阶段分段按钮
@@ -1947,7 +1980,7 @@
         state.slots.forEach(function (s) {
             const opt = document.createElement("option");
             opt.value = s.id;
-            opt.textContent = s.title + calcDeadlineShortSuffix(s.deadline);
+            opt.textContent = s.title + (s.archivedAt ? " [已完稿]" : calcDeadlineShortSuffix(s.deadline));
             if (s.id === state.activeSlotId) opt.selected = true;
             sel.appendChild(opt);
         });
@@ -1955,11 +1988,33 @@
 
     function renderDeadline() {
         const slot = getActiveSlot();
+        const kicker = document.getElementById("wb-deadline-kicker");
         const input = document.getElementById("wb-deadline");
+        const badge = document.getElementById("wb-deadline-badge");
+        const arcBar = document.getElementById("wb-archived-bar");
+        const origDdl = document.getElementById("wb-archived-orig-ddl");
+
         if (input && input.value !== (slot.deadline || "")) {
             input.value = slot.deadline || "";
         }
-        const badge = document.getElementById("wb-deadline-badge");
+
+        if (slot.archivedAt) {
+            if (kicker) kicker.textContent = "已完稿归档";
+            badge.textContent = "完稿时间 " + slot.archivedAt;
+            badge.className = "wb-deadline-readout ok";
+            if (input) input.style.display = "none";
+            if (arcBar) arcBar.style.display = "flex";
+            if (origDdl) {
+                origDdl.textContent = slot.deadline
+                    ? ("原截稿：" + slot.deadline.replace("T", " "))
+                    : "已收入旧手稿堆";
+            }
+            return;
+        }
+
+        if (kicker) kicker.textContent = "截稿时间";
+        if (input) input.style.display = "";
+        if (arcBar) arcBar.style.display = "none";
         const info = calcDeadlineBadge(slot.deadline);
         badge.textContent = info.text;
         badge.className = "wb-deadline-readout" + (info.cls ? " " + info.cls : "");
@@ -1992,6 +2047,19 @@
         // ---- 阶段 1：草稿模式（字数推进 + 专注块配额反馈） ----
         if (stage === "draft") {
             stagePanel.classList.remove("show");
+
+            if (slot.archivedAt) {
+                const pctArc = m.target > 0 ? Math.min(100, Math.round((m.current / m.target) * 100)) : 100;
+                fill.style.width = pctArc + "%";
+                fill.classList.add("done");
+                textEl.textContent = m.target > 0
+                    ? ("已完稿 · " + fmtNum(m.current) + " / " + fmtNum(m.target) + " 字")
+                    : ("已完稿 · " + fmtNum(m.current) + " 字");
+                quotaEl.className = "wb-quota-readout ok";
+                quotaEl.textContent = "已完稿归档（完稿时间 " + slot.archivedAt + "）";
+                timerPlanEl.textContent = "";
+                return;
+            }
 
             if (m.target <= 0) {
                 fill.style.width = "0%";
@@ -2044,14 +2112,17 @@
         textEl.textContent = stageLabel + " " + doneCount + " / " + items.length + " 项（" + pct + "%）";
 
         // 计时器下方提示当前修稿状态，不再拿字数压人
-        if (doneCount === items.length) {
+        if (slot.archivedAt || doneCount === items.length) {
             timerPlanEl.textContent = "";
         } else {
             timerPlanEl.textContent = stageLabel + "中：剩 " + (items.length - doneCount) + " 项待核验";
         }
 
-        // 右侧反馈条：根据字数偏差给出符合该阶段的实操诊断
-        if (doneCount === items.length) {
+        // 右侧反馈条：已归档优先显示完稿时间，否则给出该阶段的实操诊断
+        if (slot.archivedAt) {
+            quotaEl.className = "wb-quota-readout ok";
+            quotaEl.textContent = "已完稿归档（完稿时间 " + slot.archivedAt + "）";
+        } else if (doneCount === items.length) {
             quotaEl.className = "wb-quota-readout ok";
             quotaEl.textContent = isRough
                 ? "粗修全部核验通过！可切到「精修」打磨文风。"
@@ -2757,6 +2828,7 @@
         lines.push("========================================");
         lines.push("《蛾的写字台》稿件备份：" + s.title);
         lines.push("截稿时间：" + (s.deadline ? s.deadline.replace("T", " ") : "未设定"));
+        if (s.archivedAt) lines.push("完稿时间：" + s.archivedAt);
         lines.push("当前阶段：" + stInfo.label);
         lines.push("字数进度：" + (s.currentWords || 0) + " / " + (s.targetWords || 0) + " 字");
         lines.push("========================================\n");

@@ -1,6 +1,6 @@
 /* =====================================================================
-   《蛾的写字台 / The Secrétaire of Dustymoth》v2.6 工作台引擎（workbench.js）
-   v2.6 更新：备份导出全面改为标准 .json（消除浏览器脚本安全警告），导入同时兼容 .json 与旧版 .js
+   《蛾的写字台 / The Secrétaire of Dustymoth》v2.7 工作台引擎（workbench.js）
+   v2.7 更新：专注钟结束打卡改为「上轮总字数（自动填入）→ 现在总字数」自动求差，免开计算器
    v2.4 返修更新：
    1. 字数分配与计时器联动：主页与计时器下方实时显示「还需要工作 X 个 X 分钟」
       （支持在弹窗或计时器档位 5m/10m/15m/25m 随时切换并即时重算）
@@ -662,9 +662,14 @@
             '  <div id="wb-encourage-box" class="wb-checkin-drawer">' +
             '    <div id="wb-encourage-quote" class="wb-encourage-quote"></div>' +
             '    <div class="wb-row">' +
-            '      <span class="wb-hint">这一轮写了多少字？记录字数可帮你判断自己的速度：</span>' +
-            '      <input type="number" min="0" id="wb-checkin-words" class="wb-inline-num" placeholder="如 450">' +
-            '      <label class="wb-hint" style="display:flex;align-items:center;gap:4px;"><input type="checkbox" id="wb-checkin-sync" checked> 同步到已写</label>' +
+            '      <span class="wb-hint">上轮总字数</span>' +
+            '      <input type="number" min="0" id="wb-checkin-prev" class="wb-inline-num" placeholder="0" title="默认填入上轮已写字数，也可手动修正">' +
+            '      <span class="wb-hint">→ 现在总字数</span>' +
+            '      <input type="number" min="0" id="wb-checkin-now" class="wb-inline-num" style="width:94px;" placeholder="填当前总字数">' +
+            '      <span id="wb-checkin-delta" class="wb-hint" style="font-family:var(--font-mono);font-weight:700;"></span>' +
+            '    </div>' +
+            '    <div class="wb-row">' +
+            '      <label class="wb-hint" style="display:flex;align-items:center;gap:4px;"><input type="checkbox" id="wb-checkin-sync" checked> 同步更新为当前已写字数</label>' +
             '      <button type="button" class="wb-btn wb-btn-sm wb-btn-accent" id="wb-checkin-save">记入手账</button>' +
             '      <button type="button" class="wb-link-btn" id="wb-checkin-skip">这次不记</button>' +
             '    </div>' +
@@ -1407,29 +1412,61 @@
             updateTimerUI();
         });
 
-        // 打卡抽屉按钮
+        // 打卡抽屉：输入现在总字数实时计算本轮差值
+        document.getElementById("wb-checkin-prev").addEventListener("input", updateCheckinDelta);
+        document.getElementById("wb-checkin-now").addEventListener("input", updateCheckinDelta);
+        document.getElementById("wb-checkin-now").addEventListener("keydown", function (e) {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                document.getElementById("wb-checkin-save").click();
+            }
+        });
+
         document.getElementById("wb-checkin-save").addEventListener("click", function () {
-            const words = Math.max(0, Number(document.getElementById("wb-checkin-words").value) || 0);
+            const nowInput = document.getElementById("wb-checkin-now");
+            const nowRaw = nowInput.value.trim();
+            if (nowRaw === "") {
+                showToast("请先填入现在的总字数，或点「这次不记」");
+                nowInput.focus();
+                return;
+            }
+            const prevWords = Math.max(0, Number(document.getElementById("wb-checkin-prev").value) || 0);
+            const nowWords = Math.max(0, Number(nowRaw) || 0);
+            const diff = nowWords - prevWords;
+            const gainedWords = Math.max(0, diff);
             const syncToSlot = document.getElementById("wb-checkin-sync").checked;
             const slot = getActiveSlot();
+
+            const noteText = diff < 0
+                ? ("专注 " + lastFinishedMinutes + " 分钟（" + slot.title + " · 精简 " + fmtNum(Math.abs(diff)) + " 字）")
+                : ("专注 " + lastFinishedMinutes + " 分钟（" + slot.title + "）");
+
             state.global.ledger.unshift({
                 id: uid("log"),
                 date: todayDateStr(),
-                words: words,
+                words: gainedWords,
                 minutes: lastFinishedMinutes,
-                note: "专注 " + lastFinishedMinutes + " 分钟（" + slot.title + "）",
+                note: noteText,
                 source: "timer"
             });
-            if (syncToSlot && words > 0) {
-                slot.currentWords = (Number(slot.currentWords) || 0) + words;
-                document.getElementById("wb-current-words").value = slot.currentWords;
+
+            if (syncToSlot) {
+                slot.currentWords = nowWords;
+                document.getElementById("wb-current-words").value = nowWords || "";
                 renderProgress();
             }
-            document.getElementById("wb-checkin-words").value = "";
+
+            nowInput.value = "";
             document.getElementById("wb-encourage-box").classList.remove("show");
             saveState("major");
             renderLedger();
-            showToast("已记入码字手账");
+            if (diff > 0) {
+                showToast("已记入手账（本轮 +" + fmtNum(diff) + " 字）");
+            } else if (diff < 0) {
+                showToast("已记入手账（精简 " + fmtNum(Math.abs(diff)) + " 字，已更新总字数）");
+            } else {
+                showToast("已记入手账（本轮 +0 字）");
+            }
         });
 
         document.getElementById("wb-checkin-skip").addEventListener("click", function () {
@@ -1442,7 +1479,7 @@
                 note: "专注 " + lastFinishedMinutes + " 分钟（未记字数 · " + slot.title + "）",
                 source: "timer"
             });
-            document.getElementById("wb-checkin-words").value = "";
+            document.getElementById("wb-checkin-now").value = "";
             document.getElementById("wb-encourage-box").classList.remove("show");
             saveState();
             renderLedger();
@@ -1770,6 +1807,32 @@
     }
 
     // ==================== 计时器控制 ====================
+    function updateCheckinDelta() {
+        const prevEl = document.getElementById("wb-checkin-prev");
+        const nowEl = document.getElementById("wb-checkin-now");
+        const deltaEl = document.getElementById("wb-checkin-delta");
+        if (!prevEl || !nowEl || !deltaEl) return;
+        const nowRaw = nowEl.value.trim();
+        if (nowRaw === "") {
+            deltaEl.textContent = "（填完自动算差值）";
+            deltaEl.style.color = "var(--ink-tertiary)";
+            return;
+        }
+        const prev = Math.max(0, Number(prevEl.value) || 0);
+        const now = Math.max(0, Number(nowRaw) || 0);
+        const diff = now - prev;
+        if (diff > 0) {
+            deltaEl.textContent = "= 本轮 +" + fmtNum(diff) + " 字";
+            deltaEl.style.color = "var(--ok)";
+        } else if (diff < 0) {
+            deltaEl.textContent = "= 精简 " + fmtNum(Math.abs(diff)) + " 字（手账记 0 字）";
+            deltaEl.style.color = "var(--warn)";
+        } else {
+            deltaEl.textContent = "= 本轮 +0 字";
+            deltaEl.style.color = "var(--ink-secondary)";
+        }
+    }
+
     function onTimerFinished() {
         stopTimer();
         ensureTodayStats();
@@ -1779,6 +1842,11 @@
         renderLampBar();
         const quote = ENCOURAGE_QUOTES[Math.floor(Math.random() * ENCOURAGE_QUOTES.length)];
         document.getElementById("wb-encourage-quote").textContent = quote;
+        const slot = getActiveSlot();
+        const prevWords = Math.max(0, Number(slot.currentWords) || 0);
+        document.getElementById("wb-checkin-prev").value = prevWords;
+        document.getElementById("wb-checkin-now").value = "";
+        updateCheckinDelta();
         document.getElementById("wb-encourage-box").classList.add("show");
         playSoftChime();
     }

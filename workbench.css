@@ -1,6 +1,6 @@
 /* =====================================================================
    《蛾的写字台 / The Secrétaire of Dustymoth》
-   v2.5 高易读中性书志主题 + 督促仪表盘、三阶段核验与备份提醒样式（workbench.css）
+   v3.0 高易读中性书志主题 + 督促仪表盘 + 卢曼/纳博科夫双卡片盒样式（workbench.css）
    ---------------------------------------------------------------------
    仅覆盖此文件与 workbench.js 即可升级，不影响任何功能与本地数据
    ===================================================================== */
@@ -1737,4 +1737,304 @@ html, body {
 
 .wb-arc-clear-wrap.hidden {
     display: none;
+}
+
+/* ---------- v3.0 新增：卢曼卡片盒 & 纳博科夫双面索引卡 ---------- */
+.wb-cardmode-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.wb-cardmode-pane {
+    display: none;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.wb-cardmode-pane.active {
+    display: flex;
+}
+
+.wb-card-form-grid {
+    display: grid;
+    grid-template-columns: 110px 1fr 125px;
+    gap: 8px;
+}
+
+@media screen and (max-width: 640px) {
+    .wb-card-form-grid {
+        grid-template-columns: 1fr;
+    }
+}
+
+.wb-zettel-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.wb-zettel-head-left {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.wb-zettel-code {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--bg-surface);
+    background: var(--ink-primary);
+    padding: 1px 6px;
+    letter-spacing: 0.02em;
+}
+
+.wb-zettel-type {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border: 1px solid var(--rule-strong);
+    color: var(--ink-secondary);
+}
+
+.wb-zettel-type.fleeting { border-style: dashed; color: var(--warn); border-color: var(--warn); }
+.wb-zettel-type.literature { color: var(--ok); border-color: var(--ok); }
+.wb-zettel-type.hub { background: var(--accent-subtle); color: var(--ink-primary); font-weight: 700; }
+
+.wb-zettel-source {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-tertiary);
+}
+
+.wb-inline-ref {
+    display: inline-block;
+    border: none;
+    border-bottom: 1px dashed var(--ink-primary);
+    background: var(--bg-subtle);
+    color: var(--ink-primary);
+    font-family: var(--font-mono);
+    font-size: 12px;
+    padding: 0 4px;
+    cursor: pointer;
+    margin: 0 1px;
+}
+
+.wb-inline-ref:hover {
+    background: var(--ink-primary);
+    color: var(--bg-surface);
+}
+
+.wb-inline-ref.missing {
+    opacity: 0.55;
+    border-bottom-style: dotted;
+}
+
+.wb-links-box {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 10px;
+    background: var(--bg-subtle);
+    border-left: 2px solid var(--rule-strong);
+    font-size: 12px;
+}
+
+.wb-links-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+}
+
+.wb-links-label {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-tertiary);
+    white-space: nowrap;
+}
+
+.wb-link-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid var(--rule-hairline);
+    background: var(--bg-surface);
+    padding: 2px 6px;
+    font-size: 11.5px;
+    color: var(--ink-primary);
+}
+
+.wb-link-chip-rel {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--ink-tertiary);
+}
+
+.wb-link-chip-go {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--ink-primary);
+    font-size: 11.5px;
+    cursor: pointer;
+    text-align: left;
+}
+
+.wb-link-chip-go:hover {
+    text-decoration: underline;
+    text-underline-offset: 3px;
+}
+
+.wb-link-chip-note {
+    font-size: 11px;
+    color: var(--ink-secondary);
+}
+
+.wb-link-chip-del {
+    border: none;
+    background: transparent;
+    color: var(--ink-tertiary);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 0 2px;
+}
+
+.wb-link-chip-del:hover {
+    color: var(--alert);
+}
+
+.wb-card-flash {
+    animation: wbCardFlash 1.5s ease;
+}
+
+@keyframes wbCardFlash {
+    0% { background: var(--warn-bg); }
+    100% { background: transparent; }
+}
+
+/* 纳博科夫双面索引卡（克制色标，书志纸卡质感） */
+.wb-nab-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.wb-nab-back-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--ink-secondary);
+    cursor: pointer;
+    border: 1px dashed var(--rule-strong);
+    background: var(--bg-subtle);
+    padding: 5px 10px;
+    width: fit-content;
+}
+
+.wb-nab-back-toggle:hover {
+    border-color: var(--ink-primary);
+    color: var(--ink-primary);
+}
+
+.wb-nab-back-form {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--rule-hairline);
+    border-left: 3px solid var(--rule-strong);
+}
+
+.wb-nab-back-form.show {
+    display: flex;
+}
+
+.wb-nab-card {
+    padding: 13px 14px;
+    background: var(--bg-surface);
+    border: 1px solid var(--rule-hairline);
+    border-left: 4px solid var(--ink-primary);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.wb-nab-card.cat-scene { border-left-color: #3B5998; }
+.wb-nab-card.cat-dialogue { border-left-color: #2E7D5B; }
+.wb-nab-card.cat-foreshadow { border-left-color: #B44B44; }
+.wb-nab-card.cat-plot { border-left-color: #9E6B24; }
+.wb-nab-card.cat-imagery { border-left-color: #6B538C; }
+.wb-nab-card.cat-character { border-left-color: #52525B; }
+
+body.dark .wb-nab-card.cat-scene { border-left-color: #6E94DC; }
+body.dark .wb-nab-card.cat-dialogue { border-left-color: #5EC08A; }
+body.dark .wb-nab-card.cat-foreshadow { border-left-color: #E86F68; }
+body.dark .wb-nab-card.cat-plot { border-left-color: #E8AD4F; }
+body.dark .wb-nab-card.cat-imagery { border-left-color: #B096D6; }
+body.dark .wb-nab-card.cat-character { border-left-color: #A6A6AE; }
+
+.wb-nab-card.flipped {
+    background: var(--bg-subtle);
+    border-style: dashed;
+    border-left-style: solid;
+}
+
+.wb-nab-meta-badge {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border: 1px solid var(--rule-hairline);
+    color: var(--ink-secondary);
+    background: var(--bg-canvas);
+}
+
+.wb-nab-back-view {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    font-size: 12.5px;
+    line-height: 1.7;
+    color: var(--ink-primary);
+}
+
+.wb-nab-back-row {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-bottom: 5px;
+    border-bottom: 1px dashed var(--rule-hairline);
+}
+
+.wb-nab-back-row:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
+}
+
+.wb-nab-back-key {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--ink-tertiary);
+}
+
+.wb-dot {
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--alert);
+    margin-left: 4px;
+    vertical-align: middle;
 }

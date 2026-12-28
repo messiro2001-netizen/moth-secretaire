@@ -1,6 +1,6 @@
 /* =====================================================================
-   《蛾的写字台 / The Secrétaire of Dustymoth》v2.8 工作台引擎（workbench.js）
-   v2.8 更新：完稿归档保留槽位时，截稿区自动切换为绿色「完稿时间 XXXX」、下拉框改为 [已完稿]，并支持随时恢复进行中
+   《蛾的写字台 / The Secrétaire of Dustymoth》v3.0 工作台引擎（workbench.js）
+   v3.0 更新：灵感卡片盒升级为「卢曼卡片盒（分支编码+有类型双向链接）」与「纳博科夫盒（正反双面索引卡+调序洗牌拼合导出）」双模式
    v2.4 返修更新：
    1. 字数分配与计时器联动：主页与计时器下方实时显示「还需要工作 X 个 X 分钟」
       （支持在弹窗或计时器档位 5m/10m/15m/25m 随时切换并即时重算）
@@ -19,6 +19,31 @@
     const STORAGE_KEY_V1 = "writing_dojo_workbench_v1";
     const ORIGINAL_DOC_TITLE = document.title || "蛾的写字台";
     const VALID_BLOCKS = [5, 10, 15, 25];
+
+    const LUHMANN_TYPES = {
+        fleeting: { label: "闪念卡", desc: "短暂灵感 / 转永久后删除" },
+        permanent: { label: "永久卡", desc: "独立观点 / 知识 / 灵感" },
+        literature: { label: "文献卡", desc: "读书摘录 / 考据来源" },
+        hub: { label: "索引卡", desc: "Hub / 某个大主题的入口目录" }
+    };
+
+    const LUHMANN_RELATIONS = {
+        extend: { out: "顺延 / 深化", rev: "← 被深化于" },
+        support: { out: "佐证 / 案例", rev: "← 被佐证于" },
+        contradict: { out: "反驳 / 质疑", rev: "← 被质疑于" },
+        analogy: { out: "类比 / 跨界联想", rev: "↔ 跨界联想" },
+        derive: { out: "前置 / 衍生", rev: "← 衍生自" },
+        index: { out: "收入索引", rev: "← 索引归属" }
+    };
+
+    const NABOKOV_CATS = {
+        scene: "场景",
+        dialogue: "台词",
+        foreshadow: "伏笔",
+        plot: "情节",
+        imagery: "意象",
+        character: "人物切片"
+    };
 
     const STAGE_INFO = {
         draft: {
@@ -74,6 +99,73 @@
         const mm = String(d.getMinutes()).padStart(2, "0");
         const ss = String(d.getSeconds()).padStart(2, "0");
         return todayDateStr() + " " + hh + ":" + mm + ":" + ss;
+    }
+
+    // 卢曼分支编码自然排序（如 1 < 1a < 1a1 < 1a2 < 1a10 < 1b < 2 < 10）
+    function tokenizeCode(code) {
+        const str = String(code || "").trim().toLowerCase();
+        const tokens = [];
+        const parts = str.match(/\d+|[^\d]+/g) || [];
+        parts.forEach(function (p) {
+            if (/^\d+$/.test(p)) tokens.push({ isNum: true, val: Number(p) });
+            else tokens.push({ isNum: false, val: p });
+        });
+        return tokens;
+    }
+
+    function compareFolgezettel(codeA, codeB) {
+        const a = tokenizeCode(codeA);
+        const b = tokenizeCode(codeB);
+        const len = Math.max(a.length, b.length);
+        for (let i = 0; i < len; i++) {
+            if (i >= a.length) return -1;
+            if (i >= b.length) return 1;
+            const ta = a[i], tb = b[i];
+            if (ta.isNum && tb.isNum) {
+                if (ta.val !== tb.val) return ta.val - tb.val;
+            } else if (ta.isNum !== tb.isNum) {
+                return ta.isNum ? -1 : 1;
+            } else {
+                if (ta.val < tb.val) return -1;
+                if (ta.val > tb.val) return 1;
+            }
+        }
+        return 0;
+    }
+
+    function getNextTopCode(cards) {
+        let maxNum = 0;
+        (cards || []).forEach(function (c) {
+            const m = String(c.code || "").trim().match(/^(\d+)/);
+            if (m) {
+                const n = Number(m[1]);
+                if (n > maxNum) maxNum = n;
+            }
+        });
+        return String(maxNum + 1);
+    }
+
+    function getNextChildCode(parentCode, cards) {
+        const base = String(parentCode || "1").trim();
+        const existing = new Set((cards || []).map(function (c) { return String(c.code || "").trim().toLowerCase(); }));
+        if (/\d$/.test(base)) {
+            const letters = "abcdefghijklmnopqrstuvwxyz";
+            for (let i = 0; i < letters.length; i++) {
+                const cand = base + letters[i];
+                if (!existing.has(cand.toLowerCase())) return cand;
+            }
+            for (let i = 0; i < letters.length; i++) {
+                const cand = base + "z" + letters[i];
+                if (!existing.has(cand.toLowerCase())) return cand;
+            }
+            return base + "a";
+        } else {
+            for (let n = 1; n <= 999; n++) {
+                const cand = base + n;
+                if (!existing.has(cand.toLowerCase())) return cand;
+            }
+            return base + "1";
+        }
     }
 
     function fmtNum(n) {
@@ -179,6 +271,7 @@
     function createDefaultGlobal() {
         return {
             cards: [],
+            nabokovCards: [],
             ledger: [],
             archive: [],
             stats: {
@@ -197,13 +290,47 @@
         const g = createDefaultGlobal();
         if (!raw || typeof raw !== "object") return g;
         if (Array.isArray(raw.cards)) {
+            let autoIdx = 1;
             g.cards = raw.cards.map(function (c) {
+                const code = (c.code && String(c.code).trim()) ? String(c.code).trim() : String(autoIdx++);
+                const type = LUHMANN_TYPES[c.type] ? c.type : "permanent";
+                const links = Array.isArray(c.links) ? c.links.filter(function (lk) {
+                    return lk && lk.targetId;
+                }).map(function (lk) {
+                    return {
+                        targetId: String(lk.targetId),
+                        rel: LUHMANN_RELATIONS[lk.rel] ? lk.rel : "extend",
+                        note: String(lk.note || "")
+                    };
+                }) : [];
                 return {
                     id: c.id || uid("card"),
+                    code: code,
+                    type: type,
                     title: String(c.title || "未命名卡片"),
+                    source: String(c.source || ""),
                     tags: Array.isArray(c.tags) ? c.tags.filter(Boolean) : [],
                     body: String(c.body || ""),
+                    links: links,
                     createdAt: c.createdAt || nowDateTimeStr()
+                };
+            });
+        }
+        if (Array.isArray(raw.nabokovCards)) {
+            g.nabokovCards = raw.nabokovCards.map(function (nc, idx) {
+                return {
+                    id: nc.id || uid("nab"),
+                    slotId: String(nc.slotId || ""),
+                    category: NABOKOV_CATS[nc.category] ? nc.category : "scene",
+                    chapter: String(nc.chapter || ""),
+                    title: String(nc.title || "未命名索引卡"),
+                    front: String(nc.front || ""),
+                    backTime: String(nc.backTime || ""),
+                    backLexicon: String(nc.backLexicon || ""),
+                    backForeshadow: String(nc.backForeshadow || ""),
+                    backNote: String(nc.backNote || ""),
+                    order: typeof nc.order === "number" ? nc.order : idx,
+                    createdAt: nc.createdAt || nowDateTimeStr()
                 };
             });
         }
@@ -257,6 +384,7 @@
                         activeSlotId: parsed.activeSlotId || slots[0].id,
                         activeTab: tab,
                         activeSubTab: parsed.activeSubTab || "cards",
+                        activeCardMode: parsed.activeCardMode === "nabokov" ? "nabokov" : "luhmann",
                         slots: slots,
                         global: normalizeGlobal(parsed.global)
                     };
@@ -271,6 +399,7 @@
                         activeSlotId: parsedV1.activeSlotId || slots[0].id,
                         activeTab: "anchor",
                         activeSubTab: "cards",
+                        activeCardMode: "luhmann",
                         slots: slots,
                         global: createDefaultGlobal()
                     };
@@ -284,6 +413,7 @@
             activeSlotId: first.id,
             activeTab: "anchor",
             activeSubTab: "cards",
+            activeCardMode: "luhmann",
             slots: [first],
             global: createDefaultGlobal()
         };
@@ -295,7 +425,19 @@
     let editingArchiveId = null;
     let archivingSlotId = null;
     let activeCardTag = "__ALL__";
+    let activeCardType = "__ALL__";
+    let luhmannSortMode = "code"; // "code" | "time"
     let cardSearchText = "";
+    let pendingBranchParentId = null;
+    let linkingSourceCardId = null;
+    let editingLuhmannId = null;
+
+    let nabScope = "slot"; // "slot" | "global"
+    let nabChapterFilter = "__ALL__";
+    let nabCatFilter = "__ALL__";
+    let nabSearchText = "";
+    let nabFlippedIds = new Set();
+    let editingNabId = null;
     let archiveSearchText = "";
     let lastEditCountAt = 0;
 
@@ -343,7 +485,7 @@
         const btn = document.getElementById("wb-backup-remind");
         if (!btn) return;
         const bm = ensureBackupMeta();
-        const totalItems = state.global.cards.length + state.global.ledger.length + state.global.archive.length;
+        const totalItems = state.global.cards.length + state.global.nabokovCards.length + state.global.ledger.length + state.global.archive.length;
         const hasAnyContent = totalItems > 0 || state.slots.some(function (s) {
             return (s.notes && s.notes.trim()) || (s.coreConcept && s.coreConcept.trim()) ||
                 s.characters.length > 0 || s.checklist.length > 0;
@@ -814,29 +956,111 @@
             '      </div>' +
             '    </div>' +
 
-            '    <!-- 子抽屉 1：灵感卡片盒 -->' +
+            '    <!-- 子抽屉 1：灵感卡片盒（卢曼知识网络 + 纳博科夫双面索引卡） -->' +
             '    <div class="wb-subpane" data-subpane="cards">' +
-            '      <section class="wb-section">' +
-            '        <div class="wb-sec-head">' +
-            '          <span class="wb-sec-title">收入新卡片</span>' +
+            '      <div class="wb-cardmode-bar">' +
+            '        <div class="wb-seg" id="wb-cardmode-seg">' +
+            '          <button type="button" class="wb-seg-btn" data-cardmode="luhmann">卢曼卡片盒（知识网络）</button>' +
+            '          <button type="button" class="wb-seg-btn" data-cardmode="nabokov">纳博科夫盒（虚构创作）</button>' +
+            '        </div>' +
+            '      </div>' +
+
+            '      <!-- 模式 A：卢曼卡片盒 -->' +
+            '      <div id="wb-pane-luhmann" class="wb-cardmode-pane">' +
+            '        <section class="wb-section">' +
+            '          <div class="wb-sec-head">' +
+            '            <span class="wb-sec-title">新建卢曼卡片</span>' +
+            '            <div class="wb-row">' +
+            '              <button type="button" class="wb-link-btn" id="wb-exp-cards-txt">单导(.txt)</button>' +
+            '              <button type="button" class="wb-link-btn" id="wb-exp-cards-js">单导(.json)</button>' +
+            '            </div>' +
+            '          </div>' +
+            '          <div class="wb-hint">一张卡片只记一个独立的观点、考据或细节。可按分支编码（如 1 -> 1a -> 1a1）顺延记录新卡片，或为两张卡建立带逻辑关系的双向链接。</div>' +
+            '          <div id="wb-luh-branch-hint" class="wb-hint" style="display:none;color:var(--ok);font-weight:600;"></div>' +
+            '          <div class="wb-card-form-grid">' +
+            '            <input type="text" id="wb-card-code" class="wb-input" style="font-family:var(--font-mono);" placeholder="编码（如 1a）">' +
+            '            <input type="text" id="wb-card-title" class="wb-input" placeholder="卡片标题（用自己的方式转述核心观点或知识点）">' +
+            '            <select id="wb-card-type" class="wb-tpl-select" style="min-width:0;height:auto;">' +
+            '              <option value="fleeting">闪念卡</option>' +
+            '              <option value="permanent" selected>永久卡</option>' +
+            '              <option value="literature">文献卡</option>' +
+            '              <option value="hub">索引卡</option>' +
+            '            </select>' +
+            '          </div>' +
             '          <div class="wb-row">' +
-            '            <button type="button" class="wb-link-btn" id="wb-exp-cards-txt">单导(.txt)</button>' +
-            '            <button type="button" class="wb-link-btn" id="wb-exp-cards-js">单导(.json)</button>' +
+            '            <input type="text" id="wb-card-source" class="wb-input" style="flex:1;" placeholder="出处 / 参考文献（选填，如：书名、页码或网址）">' +
+            '            <input type="text" id="wb-card-tags" class="wb-input" style="flex:1;" placeholder="标签（空格隔开，如：叙事 中国史 剑术）">' +
+            '          </div>' +
+            '          <textarea id="wb-card-body" class="wb-textarea wb-serif" rows="3" placeholder="写下这张卡的核心内容（支持直接输入 [[编码]] 快速引用）"></textarea>' +
+            '          <div class="wb-row" style="justify-content:flex-end;">' +
+            '            <button type="button" class="wb-link-btn" id="wb-card-branch-cancel" style="display:none;">取消分支</button>' +
+            '            <button type="button" class="wb-btn wb-btn-primary" id="wb-card-save">收入卢曼卡片盒</button>' +
+            '          </div>' +
+            '        </section>' +
+            '        <div class="wb-row" style="flex-direction:column;align-items:stretch;">' +
+            '          <div class="wb-row">' +
+            '            <input type="text" id="wb-card-search" class="wb-input" style="flex:1;" placeholder="搜编码、标题、内容、出处或标签...">' +
+            '            <select id="wb-luh-sort" class="wb-tpl-select" style="flex:0 0 auto;min-width:110px;">' +
+            '              <option value="code" selected>按编码排序</option>' +
+            '              <option value="time">按时间最新</option>' +
+            '            </select>' +
+            '          </div>' +
+            '          <div id="wb-card-typebar" class="wb-tag-bar"></div>' +
+            '          <div id="wb-card-tagbar" class="wb-tag-bar"></div>' +
+            '        </div>' +
+            '        <div id="wb-card-list"></div>' +
+            '      </div>' +
+
+            '      <!-- 模式 B：纳博科夫盒（双面虚构索引卡） -->' +
+            '      <div id="wb-pane-nabokov" class="wb-cardmode-pane">' +
+            '        <section class="wb-section">' +
+            '          <div class="wb-sec-head">' +
+            '            <span class="wb-sec-title">新建纳博科夫索引卡</span>' +
+            '            <div class="wb-seg" id="wb-nab-scope-seg">' +
+            '              <button type="button" class="wb-seg-btn" data-nabscope="slot">当前专属</button>' +
+            '              <button type="button" class="wb-seg-btn" data-nabscope="global">全局通用</button>' +
+            '            </div>' +
+            '          </div>' +
+            '          <div class="wb-hint">正面写下场景、台词或意象碎片，背面记录时间线位置、词库、伏笔回收与自审批注。可按章节分堆、自由调序或洗牌重组。</div>' +
+            '          <div class="wb-card-form-grid" style="grid-template-columns: 112px 1fr 140px;">' +
+            '            <select id="wb-nab-cat" class="wb-tpl-select" style="min-width:0;height:auto;">' +
+            '              <option value="scene">场景</option>' +
+            '              <option value="dialogue">台词</option>' +
+            '              <option value="foreshadow">伏笔</option>' +
+            '              <option value="plot">情节</option>' +
+            '              <option value="imagery">意象</option>' +
+            '              <option value="character">人物切片</option>' +
+            '            </select>' +
+            '            <input type="text" id="wb-nab-title" class="wb-input" placeholder="这一幕或这一个瞬间的简短题名">' +
+            '            <input type="text" id="wb-nab-chapter" class="wb-input" placeholder="章节/隔板（选填）">' +
+            '          </div>' +
+            '          <textarea id="wb-nab-front" class="wb-textarea wb-serif" rows="3" placeholder="【正面 · 正文段落】直接写片段、动作或对话，不必按先后顺序..."></textarea>' +
+            '          <button type="button" class="wb-nab-back-toggle" id="wb-nab-back-toggle">▸ 展开卡背 · 控制面板（时空 / 精准备忘 / 伏笔 / 自审批注）</button>' +
+            '          <div id="wb-nab-back-form" class="wb-nab-back-form">' +
+            '            <input type="text" id="wb-nab-time" class="wb-input" placeholder="时空顺序：时间、日期、地点、出场人物（防穿帮）">' +
+            '            <input type="text" id="wb-nab-lexicon" class="wb-input" placeholder="精准备忘：专业名词、器物细节、颜色/动植物/词典备选词">' +
+            '            <input type="text" id="wb-nab-foreshadow" class="wb-input" placeholder="伏笔呼应：此处埋下什么伏笔，或回收哪张卡的伏笔与意象">' +
+            '            <input type="text" id="wb-nab-note" class="wb-input" placeholder="自我审稿批注：给自己的修改提醒（如：情绪过满需削弱 / 待核实）">' +
+            '          </div>' +
+            '          <div class="wb-row" style="justify-content:flex-end;">' +
+            '            <button type="button" class="wb-btn wb-btn-primary" id="wb-nab-save">收入纳博科夫盒</button>' +
+            '          </div>' +
+            '        </section>' +
+            '        <div class="wb-nab-toolbar">' +
+            '          <div class="wb-row">' +
+            '            <button type="button" class="wb-btn wb-btn-sm" id="wb-nab-shuffle">随机洗牌</button>' +
+            '            <button type="button" class="wb-link-btn" id="wb-nab-exp-front">拼合导出(.txt·只导正面)</button>' +
+            '            <button type="button" class="wb-link-btn" id="wb-nab-exp-full">拼合导出(.txt·附带背面)</button>' +
+            '            <button type="button" class="wb-link-btn" id="wb-nab-exp-json">单导(.json)</button>' +
             '          </div>' +
             '        </div>' +
-            '        <div class="wb-hint">存下你的灵感并打上标签，没有头绪时请来翻找你为自己积累的知识。</div>' +
-            '        <input type="text" id="wb-card-title" class="wb-input" placeholder="卡片标题（一句话概括这个灵感/知识/素材）">' +
-            '        <input type="text" id="wb-card-tags" class="wb-input" placeholder="标签（用空格隔开，如：冬季 红茶 食谱）">' +
-            '        <textarea id="wb-card-body" class="wb-textarea wb-serif" rows="3" placeholder="记下一段比喻、一句话语、一个知识点或某种微妙的氛围..."></textarea>' +
-            '        <div class="wb-row" style="justify-content:flex-end;">' +
-            '          <button type="button" class="wb-btn wb-btn-primary" id="wb-card-save">收入卡片盒</button>' +
+            '        <div class="wb-row" style="flex-direction:column;align-items:stretch;">' +
+            '          <input type="text" id="wb-nab-search" class="wb-input" placeholder="搜索正面正文、章节或卡背批注...">' +
+            '          <div id="wb-nab-chapterbar" class="wb-tag-bar"></div>' +
+            '          <div id="wb-nab-catbar" class="wb-tag-bar"></div>' +
             '        </div>' +
-            '      </section>' +
-            '      <div class="wb-row" style="flex-direction:column;align-items:stretch;">' +
-            '        <input type="text" id="wb-card-search" class="wb-input" placeholder="搜索卡片内容或标签...">' +
-            '        <div id="wb-card-tagbar" class="wb-tag-bar"></div>' +
+            '        <div id="wb-nab-list"></div>' +
             '      </div>' +
-            '      <div id="wb-card-list"></div>' +
             '    </div>' +
 
             '    <!-- 子抽屉 2：码字手账 -->' +
@@ -990,6 +1214,95 @@
             '  </div>' +
             '</div>';
         document.body.appendChild(impModal);
+
+        // 弹窗 4：卢曼卡片添加双向关联
+        const linkModal = document.createElement("div");
+        linkModal.id = "wb-link-modal";
+        linkModal.className = "wb-modal-mask";
+        linkModal.innerHTML =
+            '<div class="wb-modal">' +
+            '  <h3 class="wb-modal-title">建立卡片双向关联</h3>' +
+            '  <div id="wb-link-src-label" class="wb-hint"></div>' +
+            '  <div><span class="wb-sub-label">关联关系类型（对方卡片自动显示对应反向语义）</span>' +
+            '    <select id="wb-link-rel" class="wb-tpl-select" style="width:100%;height:34px;">' +
+            '      <option value="extend">顺延 / 深化（反向：← 被深化于）</option>' +
+            '      <option value="support">佐证 / 案例（反向：← 被佐证于）</option>' +
+            '      <option value="contradict">反驳 / 质疑（反向：← 被质疑于）</option>' +
+            '      <option value="analogy">类比 / 跨界联想（反向：↔ 跨界联想）</option>' +
+            '      <option value="derive">前置 / 衍生（反向：← 衍生自）</option>' +
+            '      <option value="index">收入索引（反向：← 索引归属）</option>' +
+            '    </select>' +
+            '  </div>' +
+            '  <div><span class="wb-sub-label">选择目标卡片</span><select id="wb-link-target" class="wb-tpl-select" style="width:100%;height:34px;"></select></div>' +
+            '  <div><span class="wb-sub-label">关联备注（选填）</span><input type="text" id="wb-link-note" class="wb-input" placeholder="一句话写明为何关联（如：反例 / 补充史料）"></div>' +
+            '  <div class="wb-modal-actions">' +
+            '    <button type="button" class="wb-btn" id="wb-link-cancel">取消</button>' +
+            '    <button type="button" class="wb-btn wb-btn-primary" id="wb-link-confirm">确认关联</button>' +
+            '  </div>' +
+            '</div>';
+        document.body.appendChild(linkModal);
+
+        // 弹窗 5：编辑卢曼卡片
+        const editLuhModal = document.createElement("div");
+        editLuhModal.id = "wb-edit-luh-modal";
+        editLuhModal.className = "wb-modal-mask";
+        editLuhModal.innerHTML =
+            '<div class="wb-modal">' +
+            '  <h3 class="wb-modal-title">编辑卢曼卡片</h3>' +
+            '  <div class="wb-row">' +
+            '    <div style="width:100px;"><span class="wb-sub-label">编码</span><input type="text" id="wb-eluh-code" class="wb-input" style="font-family:var(--font-mono);"></div>' +
+            '    <div style="flex:1;"><span class="wb-sub-label">类型</span>' +
+            '      <select id="wb-eluh-type" class="wb-tpl-select" style="width:100%;height:36px;">' +
+            '        <option value="fleeting">闪念卡</option>' +
+            '        <option value="permanent">永久卡</option>' +
+            '        <option value="literature">文献卡</option>' +
+            '        <option value="hub">索引卡</option>' +
+            '      </select>' +
+            '    </div>' +
+            '  </div>' +
+            '  <div><span class="wb-sub-label">卡片标题</span><input type="text" id="wb-eluh-title" class="wb-input"></div>' +
+            '  <div><span class="wb-sub-label">出处 / 参考文献</span><input type="text" id="wb-eluh-source" class="wb-input"></div>' +
+            '  <div><span class="wb-sub-label">标签（空格隔开）</span><input type="text" id="wb-eluh-tags" class="wb-input"></div>' +
+            '  <div><span class="wb-sub-label">正文（支持 [[编码]] 引用）</span><textarea id="wb-eluh-body" class="wb-textarea wb-serif" rows="5"></textarea></div>' +
+            '  <div class="wb-modal-actions">' +
+            '    <button type="button" class="wb-btn" id="wb-eluh-cancel">取消</button>' +
+            '    <button type="button" class="wb-btn wb-btn-primary" id="wb-eluh-save">保存修改</button>' +
+            '  </div>' +
+            '</div>';
+        document.body.appendChild(editLuhModal);
+
+        // 弹窗 6：编辑纳博科夫双面索引卡
+        const editNabModal = document.createElement("div");
+        editNabModal.id = "wb-edit-nab-modal";
+        editNabModal.className = "wb-modal-mask";
+        editNabModal.innerHTML =
+            '<div class="wb-modal">' +
+            '  <h3 class="wb-modal-title">编辑纳博科夫索引卡</h3>' +
+            '  <div class="wb-row">' +
+            '    <div style="width:110px;"><span class="wb-sub-label">性质色标</span>' +
+            '      <select id="wb-enab-cat" class="wb-tpl-select" style="width:100%;height:36px;">' +
+            '        <option value="scene">场景</option>' +
+            '        <option value="dialogue">台词</option>' +
+            '        <option value="foreshadow">伏笔</option>' +
+            '        <option value="plot">情节</option>' +
+            '        <option value="imagery">意象</option>' +
+            '        <option value="character">人物切片</option>' +
+            '      </select>' +
+            '    </div>' +
+            '    <div style="flex:1;"><span class="wb-sub-label">归属章节 / 隔板</span><input type="text" id="wb-enab-chapter" class="wb-input" placeholder="留空归入未归位碎片"></div>' +
+            '  </div>' +
+            '  <div><span class="wb-sub-label">正面标题</span><input type="text" id="wb-enab-title" class="wb-input"></div>' +
+            '  <div><span class="wb-sub-label">正面 · 正文段落</span><textarea id="wb-enab-front" class="wb-textarea wb-serif" rows="4"></textarea></div>' +
+            '  <div><span class="wb-sub-label">卡背 · 时空顺序</span><input type="text" id="wb-enab-time" class="wb-input"></div>' +
+            '  <div><span class="wb-sub-label">卡背 · 精准备忘</span><input type="text" id="wb-enab-lexicon" class="wb-input"></div>' +
+            '  <div><span class="wb-sub-label">卡背 · 伏笔呼应</span><input type="text" id="wb-enab-foreshadow" class="wb-input"></div>' +
+            '  <div><span class="wb-sub-label">卡背 · 自我审稿批注</span><input type="text" id="wb-enab-note" class="wb-input"></div>' +
+            '  <div class="wb-modal-actions">' +
+            '    <button type="button" class="wb-btn" id="wb-enab-cancel">取消</button>' +
+            '    <button type="button" class="wb-btn wb-btn-primary" id="wb-enab-save">保存修改</button>' +
+            '  </div>' +
+            '</div>';
+        document.body.appendChild(editNabModal);
 
         const toast = document.createElement("div");
         toast.id = "wb-toast";
@@ -1518,36 +1831,252 @@
             renderLedger();
         });
 
-        // 灵感卡片盒
+        // 灵感卡片盒：顶部双模式切换（卢曼 / 纳博科夫）
+        document.querySelectorAll("#wb-cardmode-seg .wb-seg-btn").forEach(function (btn) {
+            btn.addEventListener("click", function () {
+                state.activeCardMode = btn.dataset.cardmode;
+                saveState(false);
+                renderCardMode();
+            });
+        });
+
+        // ---- 模式 A：卢曼卡片盒事件 ----
+        function clearBranchMode() {
+            pendingBranchParentId = null;
+            const hint = document.getElementById("wb-luh-branch-hint");
+            const cancelBtn = document.getElementById("wb-card-branch-cancel");
+            if (hint) { hint.style.display = "none"; hint.textContent = ""; }
+            if (cancelBtn) cancelBtn.style.display = "none";
+            document.getElementById("wb-card-code").value = getNextTopCode(state.global.cards);
+        }
+
+        document.getElementById("wb-card-branch-cancel").addEventListener("click", clearBranchMode);
+
         document.getElementById("wb-card-save").addEventListener("click", function () {
+            const codeEl = document.getElementById("wb-card-code");
+            const typeEl = document.getElementById("wb-card-type");
             const titleEl = document.getElementById("wb-card-title");
+            const sourceEl = document.getElementById("wb-card-source");
             const tagsEl = document.getElementById("wb-card-tags");
             const bodyEl = document.getElementById("wb-card-body");
+
             const title = titleEl.value.trim();
             const body = bodyEl.value.trim();
             if (!title && !body) {
-                showToast("先写点标题或内容再收入卡片盒吧");
+                showToast("先写点标题或内容再收入卢曼卡片盒吧");
                 return;
             }
+            const code = codeEl.value.trim() || getNextTopCode(state.global.cards);
             const tags = tagsEl.value.trim() ? tagsEl.value.trim().split(/\s+/).filter(Boolean) : [];
-            state.global.cards.unshift({
+            const newCard = {
                 id: uid("card"),
-                title: title || "灵感碎片",
+                code: code,
+                type: LUHMANN_TYPES[typeEl.value] ? typeEl.value : "permanent",
+                title: title || "未命名卡片",
+                source: sourceEl.value.trim(),
                 tags: tags,
                 body: body,
+                links: [],
                 createdAt: nowDateTimeStr()
-            });
+            };
+
+            // 若是从某张父卡新建的分支子卡，自动挂载一条「顺延 / 深化」双向关联
+            if (pendingBranchParentId) {
+                const parentCard = state.global.cards.find(function (c) { return c.id === pendingBranchParentId; });
+                if (parentCard) {
+                    newCard.links.push({ targetId: parentCard.id, rel: "extend", note: "分支顺延" });
+                }
+            }
+
+            state.global.cards.unshift(newCard);
             titleEl.value = "";
+            sourceEl.value = "";
             tagsEl.value = "";
             bodyEl.value = "";
+            clearBranchMode();
             saveState("major");
             renderCards();
-            showToast("已收入灵感卡片盒");
+            showToast("已收入卢曼卡片盒（编码 " + code + "）");
         });
 
         document.getElementById("wb-card-search").addEventListener("input", function (e) {
             cardSearchText = e.target.value.trim().toLowerCase();
             renderCards();
+        });
+
+        document.getElementById("wb-luh-sort").addEventListener("change", function (e) {
+            luhmannSortMode = e.target.value;
+            renderCards();
+        });
+
+        // 弹窗 4：建立卢曼有类型双向关联
+        document.getElementById("wb-link-cancel").addEventListener("click", function () {
+            linkingSourceCardId = null;
+            document.getElementById("wb-link-modal").classList.remove("show");
+        });
+        document.getElementById("wb-link-confirm").addEventListener("click", function () {
+            if (!linkingSourceCardId) return;
+            const src = state.global.cards.find(function (c) { return c.id === linkingSourceCardId; });
+            const targetId = document.getElementById("wb-link-target").value;
+            const rel = document.getElementById("wb-link-rel").value || "extend";
+            const note = document.getElementById("wb-link-note").value.trim();
+            if (!src || !targetId) {
+                showToast("请选择要关联的目标卡片");
+                return;
+            }
+            if (!Array.isArray(src.links)) src.links = [];
+            const exists = src.links.some(function (lk) { return lk.targetId === targetId && lk.rel === rel; });
+            if (exists) {
+                showToast("这两张卡片已有相同的关联关系");
+                return;
+            }
+            src.links.push({ targetId: targetId, rel: rel, note: note });
+            linkingSourceCardId = null;
+            document.getElementById("wb-link-modal").classList.remove("show");
+            saveState("major");
+            renderCards();
+            showToast("已建立双向关联");
+        });
+
+        // 弹窗 5：编辑卢曼卡片
+        document.getElementById("wb-eluh-cancel").addEventListener("click", function () {
+            editingLuhmannId = null;
+            document.getElementById("wb-edit-luh-modal").classList.remove("show");
+        });
+        document.getElementById("wb-eluh-save").addEventListener("click", function () {
+            if (!editingLuhmannId) return;
+            const c = state.global.cards.find(function (x) { return x.id === editingLuhmannId; });
+            if (c) {
+                c.code = document.getElementById("wb-eluh-code").value.trim() || c.code;
+                c.type = LUHMANN_TYPES[document.getElementById("wb-eluh-type").value] ? document.getElementById("wb-eluh-type").value : "permanent";
+                c.title = document.getElementById("wb-eluh-title").value.trim() || "未命名卡片";
+                c.source = document.getElementById("wb-eluh-source").value.trim();
+                const tr = document.getElementById("wb-eluh-tags").value.trim();
+                c.tags = tr ? tr.split(/\s+/).filter(Boolean) : [];
+                c.body = document.getElementById("wb-eluh-body").value.trim();
+            }
+            editingLuhmannId = null;
+            document.getElementById("wb-edit-luh-modal").classList.remove("show");
+            saveState("major");
+            renderCards();
+            showToast("已保存卢曼卡片修改");
+        });
+
+        // ---- 模式 B：纳博科夫盒事件 ----
+        document.querySelectorAll("#wb-nab-scope-seg .wb-seg-btn").forEach(function (btn) {
+            btn.addEventListener("click", function () {
+                nabScope = btn.dataset.nabscope;
+                nabChapterFilter = "__ALL__";
+                renderNabokov();
+            });
+        });
+
+        document.getElementById("wb-nab-back-toggle").addEventListener("click", function () {
+            const box = document.getElementById("wb-nab-back-form");
+            const open = box.classList.toggle("show");
+            this.textContent = (open ? "▾ 收起" : "▸ 展开") + "卡背 · 控制面板（时空 / 精准备忘 / 伏笔 / 自审批注）";
+        });
+
+        document.getElementById("wb-nab-save").addEventListener("click", function () {
+            const cat = document.getElementById("wb-nab-cat").value || "scene";
+            const titleEl = document.getElementById("wb-nab-title");
+            const chapEl = document.getElementById("wb-nab-chapter");
+            const frontEl = document.getElementById("wb-nab-front");
+            const timeEl = document.getElementById("wb-nab-time");
+            const lexEl = document.getElementById("wb-nab-lexicon");
+            const foreEl = document.getElementById("wb-nab-foreshadow");
+            const noteEl = document.getElementById("wb-nab-note");
+
+            const title = titleEl.value.trim();
+            const front = frontEl.value.trim();
+            if (!title && !front) {
+                showToast("至少写下卡片标题或正面正文吧");
+                return;
+            }
+            const curSlotId = nabScope === "slot" ? getActiveSlot().id : "";
+            const scoped = getNabokovScopedCards();
+            const maxOrd = scoped.reduce(function (m, x) { return Math.max(m, Number(x.order) || 0); }, -1);
+
+            state.global.nabokovCards.push({
+                id: uid("nab"),
+                slotId: curSlotId,
+                category: NABOKOV_CATS[cat] ? cat : "scene",
+                chapter: chapEl.value.trim(),
+                title: title || "未命名片段",
+                front: front,
+                backTime: timeEl.value.trim(),
+                backLexicon: lexEl.value.trim(),
+                backForeshadow: foreEl.value.trim(),
+                backNote: noteEl.value.trim(),
+                order: maxOrd + 1,
+                createdAt: nowDateTimeStr()
+            });
+
+            titleEl.value = "";
+            frontEl.value = "";
+            timeEl.value = "";
+            lexEl.value = "";
+            foreEl.value = "";
+            noteEl.value = "";
+            saveState("major");
+            renderNabokov();
+            showToast("已收入纳博科夫盒");
+        });
+
+        document.getElementById("wb-nab-search").addEventListener("input", function (e) {
+            nabSearchText = e.target.value.trim().toLowerCase();
+            renderNabokov();
+        });
+
+        document.getElementById("wb-nab-shuffle").addEventListener("click", function () {
+            const list = getFilteredNabokovCards();
+            if (list.length < 2) {
+                showToast("当前至少需要 2 张卡片才能洗牌");
+                return;
+            }
+            const orders = list.map(function (c) { return c.order; });
+            for (let i = orders.length - 1; i > 0; i--) {
+                const j = Math.floor(Math.random() * (i + 1));
+                const tmp = orders[i];
+                orders[i] = orders[j];
+                orders[j] = tmp;
+            }
+            list.forEach(function (c, i) { c.order = orders[i]; });
+            saveState("major");
+            renderNabokov();
+            showToast("已随机打乱当前卡片顺序");
+        });
+
+        document.getElementById("wb-nab-exp-front").addEventListener("click", function () { exportNabokovTxt(false); });
+        document.getElementById("wb-nab-exp-full").addEventListener("click", function () { exportNabokovTxt(true); });
+        document.getElementById("wb-nab-exp-json").addEventListener("click", function () {
+            downloadFile("蛾的写字台_纳博科夫盒_" + todayDateStr() + ".json", makeJsonBackupContent("nabokov", { nabokovCards: state.global.nabokovCards }), "application/json;charset=utf-8");
+            showToast("已导出纳博科夫盒 .json");
+        });
+
+        // 弹窗 6：编辑纳博科夫索引卡
+        document.getElementById("wb-enab-cancel").addEventListener("click", function () {
+            editingNabId = null;
+            document.getElementById("wb-edit-nab-modal").classList.remove("show");
+        });
+        document.getElementById("wb-enab-save").addEventListener("click", function () {
+            if (!editingNabId) return;
+            const nc = state.global.nabokovCards.find(function (x) { return x.id === editingNabId; });
+            if (nc) {
+                nc.category = NABOKOV_CATS[document.getElementById("wb-enab-cat").value] ? document.getElementById("wb-enab-cat").value : "scene";
+                nc.chapter = document.getElementById("wb-enab-chapter").value.trim();
+                nc.title = document.getElementById("wb-enab-title").value.trim() || "未命名片段";
+                nc.front = document.getElementById("wb-enab-front").value.trim();
+                nc.backTime = document.getElementById("wb-enab-time").value.trim();
+                nc.backLexicon = document.getElementById("wb-enab-lexicon").value.trim();
+                nc.backForeshadow = document.getElementById("wb-enab-foreshadow").value.trim();
+                nc.backNote = document.getElementById("wb-enab-note").value.trim();
+            }
+            editingNabId = null;
+            document.getElementById("wb-edit-nab-modal").classList.remove("show");
+            saveState("major");
+            renderNabokov();
+            showToast("已保存纳博科夫卡片修改");
         });
 
         // 码字手账手动记录
@@ -1758,16 +2287,20 @@
         if (parsed.scope === "all") {
             const g = d.global || {};
             parts.push("整台备份（稿件 " + (Array.isArray(d.slots) ? d.slots.length : 0) + " 份）");
-            parts.push("卡片 " + (Array.isArray(g.cards) ? g.cards.length : 0) + " 张");
+            parts.push("卢曼卡 " + (Array.isArray(g.cards) ? g.cards.length : 0) + " 张");
+            parts.push("纳博科夫卡 " + (Array.isArray(g.nabokovCards) ? g.nabokovCards.length : 0) + " 张");
             parts.push("手账 " + (Array.isArray(g.ledger) ? g.ledger.length : 0) + " 条");
             parts.push("旧手稿 " + (Array.isArray(g.archive) ? g.archive.length : 0) + " 篇");
         } else if (parsed.scope === "global") {
             parts.push("全局抽屉");
-            parts.push("卡片 " + (Array.isArray(d.cards) ? d.cards.length : 0) + " 张");
+            parts.push("卢曼卡 " + (Array.isArray(d.cards) ? d.cards.length : 0) + " 张");
+            parts.push("纳博科夫卡 " + (Array.isArray(d.nabokovCards) ? d.nabokovCards.length : 0) + " 张");
             parts.push("手账 " + (Array.isArray(d.ledger) ? d.ledger.length : 0) + " 条");
             parts.push("旧手稿 " + (Array.isArray(d.archive) ? d.archive.length : 0) + " 篇");
         } else if (parsed.scope === "cards") {
-            parts.push("灵感卡片盒（" + (Array.isArray(d.cards) ? d.cards.length : 0) + " 张）");
+            parts.push("卢曼卡片盒（" + (Array.isArray(d.cards) ? d.cards.length : 0) + " 张）");
+        } else if (parsed.scope === "nabokov") {
+            parts.push("纳博科夫盒（" + (Array.isArray(d.nabokovCards) ? d.nabokovCards.length : 0) + " 张）");
         } else if (parsed.scope === "ledger") {
             parts.push("码字手账（" + (Array.isArray(d.ledger) ? d.ledger.length : 0) + " 条）");
         } else if (parsed.scope === "archive") {
@@ -1805,6 +2338,7 @@
             } else {
                 if (incomingSlots.length) state.slots = mergeById(state.slots, incomingSlots);
                 state.global.cards = mergeById(state.global.cards, incomingGlobal.cards);
+                state.global.nabokovCards = mergeById(state.global.nabokovCards, incomingGlobal.nabokovCards);
                 state.global.ledger = mergeById(state.global.ledger, incomingGlobal.ledger);
                 state.global.archive = mergeById(state.global.archive, incomingGlobal.archive);
                 state.global.stats.totalLamps = Math.max(state.global.stats.totalLamps, incomingGlobal.stats.totalLamps);
@@ -1815,6 +2349,7 @@
                 state.global = incomingGlobal;
             } else {
                 state.global.cards = mergeById(state.global.cards, incomingGlobal.cards);
+                state.global.nabokovCards = mergeById(state.global.nabokovCards, incomingGlobal.nabokovCards);
                 state.global.ledger = mergeById(state.global.ledger, incomingGlobal.ledger);
                 state.global.archive = mergeById(state.global.archive, incomingGlobal.archive);
                 state.global.stats.totalLamps = Math.max(state.global.stats.totalLamps, incomingGlobal.stats.totalLamps);
@@ -1822,6 +2357,9 @@
         } else if (scope === "cards") {
             const incoming = normalizeGlobal({ cards: d.cards }).cards;
             state.global.cards = replaceMode ? incoming : mergeById(state.global.cards, incoming);
+        } else if (scope === "nabokov") {
+            const incoming = normalizeGlobal({ nabokovCards: d.nabokovCards }).nabokovCards;
+            state.global.nabokovCards = replaceMode ? incoming : mergeById(state.global.nabokovCards, incoming);
         } else if (scope === "ledger") {
             const incomingG = normalizeGlobal({ ledger: d.ledger, stats: d.stats });
             state.global.ledger = replaceMode ? incomingG.ledger : mergeById(state.global.ledger, incomingG.ledger);
@@ -1968,7 +2506,9 @@
         renderOutline();
         renderLampBar();
         updateTimerUI();
+        renderCardMode();
         renderCards();
+        renderNabokov();
         renderLedger();
         renderArchive();
         renderBackupReminder();
@@ -2489,11 +3029,175 @@
         });
     }
 
+    function renderCardMode() {
+        const mode = state.activeCardMode === "nabokov" ? "nabokov" : "luhmann";
+        document.querySelectorAll("#wb-cardmode-seg .wb-seg-btn").forEach(function (b) {
+            b.classList.toggle("active", b.dataset.cardmode === mode);
+        });
+        const luhPane = document.getElementById("wb-pane-luhmann");
+        const nabPane = document.getElementById("wb-pane-nabokov");
+        if (luhPane) luhPane.classList.toggle("active", mode === "luhmann");
+        if (nabPane) nabPane.classList.toggle("active", mode === "nabokov");
+    }
+
+    function openLinkModal(sourceCard) {
+        const others = state.global.cards.filter(function (c) { return c.id !== sourceCard.id; });
+        if (!others.length) {
+            showToast("目前还没有其他卡片可以关联，先再记一张卡吧");
+            return;
+        }
+        linkingSourceCardId = sourceCard.id;
+        document.getElementById("wb-link-src-label").textContent = "源卡片：[" + sourceCard.code + "] " + sourceCard.title;
+        const sel = document.getElementById("wb-link-target");
+        sel.innerHTML = "";
+        others.slice().sort(function (a, b) { return compareFolgezettel(a.code, b.code); }).forEach(function (c) {
+            const opt = document.createElement("option");
+            opt.value = c.id;
+            opt.textContent = "[" + c.code + "] " + c.title;
+            sel.appendChild(opt);
+        });
+        document.getElementById("wb-link-rel").value = "extend";
+        document.getElementById("wb-link-note").value = "";
+        document.getElementById("wb-link-modal").classList.add("show");
+    }
+
+    function openEditLuhmannModal(card) {
+        editingLuhmannId = card.id;
+        document.getElementById("wb-eluh-code").value = card.code || "";
+        document.getElementById("wb-eluh-type").value = LUHMANN_TYPES[card.type] ? card.type : "permanent";
+        document.getElementById("wb-eluh-title").value = card.title || "";
+        document.getElementById("wb-eluh-source").value = card.source || "";
+        document.getElementById("wb-eluh-tags").value = (card.tags || []).join(" ");
+        document.getElementById("wb-eluh-body").value = card.body || "";
+        document.getElementById("wb-edit-luh-modal").classList.add("show");
+    }
+
+    function jumpToLuhmannCard(targetId) {
+        // 如目标卡被筛选隐藏，自动清空筛选确保必然直达
+        let el = document.querySelector('[data-luh-id="' + targetId + '"]');
+        if (!el) {
+            activeCardTag = "__ALL__";
+            activeCardType = "__ALL__";
+            cardSearchText = "";
+            const sEl = document.getElementById("wb-card-search");
+            if (sEl) sEl.value = "";
+            renderCards();
+            el = document.querySelector('[data-luh-id="' + targetId + '"]');
+        }
+        if (el) {
+            el.scrollIntoView({ behavior: "smooth", block: "center" });
+            el.classList.remove("wb-card-flash");
+            void el.offsetWidth;
+            el.classList.add("wb-card-flash");
+        }
+    }
+
+    function buildLuhmannBodyWithRefs(bodyText, codeMap) {
+        const frag = document.createDocumentFragment();
+        const text = String(bodyText || "");
+        const re = /\[\[([^\[\]]+)\]\]/g;
+        let lastIdx = 0;
+        let match;
+        while ((match = re.exec(text)) !== null) {
+            if (match.index > lastIdx) {
+                frag.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
+            }
+            const rawCode = match[1].trim();
+            const target = codeMap.get(rawCode.toLowerCase());
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "wb-inline-ref" + (target ? "" : " missing");
+            btn.textContent = "[[" + rawCode + "]]";
+            if (target) {
+                btn.title = "跳转到 [" + target.code + "] " + target.title;
+                btn.addEventListener("click", function () { jumpToLuhmannCard(target.id); });
+            } else {
+                btn.title = "尚未找到编码为 " + rawCode + " 的卡片";
+            }
+            frag.appendChild(btn);
+            lastIdx = re.lastIndex;
+        }
+        if (lastIdx < text.length) {
+            frag.appendChild(document.createTextNode(text.slice(lastIdx)));
+        }
+        return frag;
+    }
+
     function renderCards() {
         const cards = state.global.cards;
+        const typeBar = document.getElementById("wb-card-typebar");
         const tagBar = document.getElementById("wb-card-tagbar");
         const listEl = document.getElementById("wb-card-list");
+        const codeInput = document.getElementById("wb-card-code");
 
+        if (codeInput && !pendingBranchParentId && !codeInput.value.trim()) {
+            codeInput.value = getNextTopCode(cards);
+        }
+
+        // 建立 id 索引、编码索引与反向引用表（含显式关联 + 正文 [[编码]]）
+        const idMap = new Map();
+        const codeMap = new Map();
+        const backlinksMap = new Map();
+        cards.forEach(function (c) {
+            idMap.set(c.id, c);
+            if (c.code) codeMap.set(String(c.code).trim().toLowerCase(), c);
+            backlinksMap.set(c.id, []);
+        });
+
+        cards.forEach(function (src) {
+            const seenInline = new Set();
+            (src.links || []).forEach(function (lk) {
+                if (backlinksMap.has(lk.targetId)) {
+                    const relInfo = LUHMANN_RELATIONS[lk.rel] || LUHMANN_RELATIONS.extend;
+                    backlinksMap.get(lk.targetId).push({
+                        fromCard: src,
+                        relLabel: relInfo.rev,
+                        note: lk.note || ""
+                    });
+                }
+            });
+            const re = /\[\[([^\[\]]+)\]\]/g;
+            let m;
+            while ((m = re.exec(src.body || "")) !== null) {
+                const target = codeMap.get(m[1].trim().toLowerCase());
+                if (target && target.id !== src.id && !seenInline.has(target.id)) {
+                    seenInline.add(target.id);
+                    backlinksMap.get(target.id).push({
+                        fromCard: src,
+                        relLabel: "← 正文提及",
+                        note: ""
+                    });
+                }
+            }
+        });
+
+        // 1. 卡片类型筛选栏（闪念 / 永久 / 文献 / 索引）
+        typeBar.innerHTML = "";
+        const allTypeBtn = document.createElement("button");
+        allTypeBtn.type = "button";
+        allTypeBtn.className = "wb-tag-pill" + (activeCardType === "__ALL__" ? " active" : "");
+        allTypeBtn.textContent = "全部类型 (" + cards.length + ")";
+        allTypeBtn.addEventListener("click", function () {
+            activeCardType = "__ALL__";
+            renderCards();
+        });
+        typeBar.appendChild(allTypeBtn);
+
+        Object.keys(LUHMANN_TYPES).forEach(function (tk) {
+            const cnt = cards.filter(function (c) { return (c.type || "permanent") === tk; }).length;
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "wb-tag-pill" + (activeCardType === tk ? " active" : "");
+            b.textContent = LUHMANN_TYPES[tk].label + " (" + cnt + ")";
+            b.title = LUHMANN_TYPES[tk].desc;
+            b.addEventListener("click", function () {
+                activeCardType = tk;
+                renderCards();
+            });
+            typeBar.appendChild(b);
+        });
+
+        // 2. 标签筛选栏
         const tagSet = new Set();
         cards.forEach(function (c) {
             (c.tags || []).forEach(function (t) { tagSet.add(t); });
@@ -2501,44 +3205,51 @@
         if (activeCardTag !== "__ALL__" && !tagSet.has(activeCardTag)) {
             activeCardTag = "__ALL__";
         }
-
         tagBar.innerHTML = "";
-        const allBtn = document.createElement("button");
-        allBtn.type = "button";
-        allBtn.className = "wb-tag-pill" + (activeCardTag === "__ALL__" ? " active" : "");
-        allBtn.textContent = "全部卡片 (" + cards.length + ")";
-        allBtn.addEventListener("click", function () {
-            activeCardTag = "__ALL__";
-            renderCards();
-        });
-        tagBar.appendChild(allBtn);
-
-        Array.from(tagSet).forEach(function (t) {
-            const b = document.createElement("button");
-            b.type = "button";
-            b.className = "wb-tag-pill" + (activeCardTag === t ? " active" : "");
-            b.textContent = "#" + t;
-            b.addEventListener("click", function () {
-                activeCardTag = t;
+        if (tagSet.size > 0) {
+            const allTagBtn = document.createElement("button");
+            allTagBtn.type = "button";
+            allTagBtn.className = "wb-tag-pill" + (activeCardTag === "__ALL__" ? " active" : "");
+            allTagBtn.textContent = "全部标签";
+            allTagBtn.addEventListener("click", function () {
+                activeCardTag = "__ALL__";
                 renderCards();
             });
-            tagBar.appendChild(b);
-        });
+            tagBar.appendChild(allTagBtn);
 
+            Array.from(tagSet).forEach(function (t) {
+                const b = document.createElement("button");
+                b.type = "button";
+                b.className = "wb-tag-pill" + (activeCardTag === t ? " active" : "");
+                b.textContent = "#" + t;
+                b.addEventListener("click", function () {
+                    activeCardTag = t;
+                    renderCards();
+                });
+                tagBar.appendChild(b);
+            });
+        }
+
+        // 3. 过滤与排序（默认按卢曼编码自然排序）
         const filtered = cards.filter(function (c) {
+            if (activeCardType !== "__ALL__" && (c.type || "permanent") !== activeCardType) return false;
             if (activeCardTag !== "__ALL__" && !(c.tags || []).includes(activeCardTag)) return false;
             if (cardSearchText) {
-                const hay = (c.title + " " + c.body + " " + (c.tags || []).join(" ")).toLowerCase();
+                const hay = (c.code + " " + c.title + " " + c.body + " " + (c.source || "") + " " + (c.tags || []).join(" ")).toLowerCase();
                 if (!hay.includes(cardSearchText)) return false;
             }
             return true;
         });
 
+        if (luhmannSortMode === "code") {
+            filtered.sort(function (a, b) { return compareFolgezettel(a.code, b.code); });
+        }
+
         listEl.innerHTML = "";
         if (!filtered.length) {
             const empty = document.createElement("div");
             empty.className = "wb-hint";
-            empty.textContent = cards.length ? "没有找到匹配的卡片。" : "卡片盒空荡荡的，请投喂它。";
+            empty.textContent = cards.length ? "没有找到匹配的卢曼卡片。" : "卢曼卡片盒空荡荡的，写下第一张知识或观点卡片吧。";
             listEl.appendChild(empty);
             return;
         }
@@ -2546,15 +3257,174 @@
         filtered.forEach(function (c) {
             const cardEl = document.createElement("div");
             cardEl.className = "wb-zettel-card";
+            cardEl.dataset.luhId = c.id;
 
-            const titleEl = document.createElement("div");
+            // 头部：编码 + 类型徽章 + 标题 + 快捷分支/关联按钮
+            const head = document.createElement("div");
+            head.className = "wb-zettel-head";
+
+            const headLeft = document.createElement("div");
+            headLeft.className = "wb-zettel-head-left";
+
+            const codeBadge = document.createElement("span");
+            codeBadge.className = "wb-zettel-code";
+            codeBadge.textContent = c.code || "?";
+
+            const tKey = LUHMANN_TYPES[c.type] ? c.type : "permanent";
+            const typeBadge = document.createElement("span");
+            typeBadge.className = "wb-zettel-type " + tKey;
+            typeBadge.textContent = LUHMANN_TYPES[tKey].label;
+
+            const titleEl = document.createElement("span");
             titleEl.className = "wb-zettel-title";
             titleEl.textContent = c.title;
 
-            const bodyEl = document.createElement("div");
-            bodyEl.className = "wb-zettel-body";
-            bodyEl.textContent = c.body;
+            headLeft.appendChild(codeBadge);
+            headLeft.appendChild(typeBadge);
+            headLeft.appendChild(titleEl);
 
+            const headRight = document.createElement("div");
+            headRight.className = "wb-row";
+
+            const branchBtn = document.createElement("button");
+            branchBtn.type = "button";
+            branchBtn.className = "wb-link-btn accent";
+            branchBtn.textContent = "+ 新建分支子卡";
+            branchBtn.addEventListener("click", function () {
+                const nextChild = getNextChildCode(c.code, state.global.cards);
+                pendingBranchParentId = c.id;
+                document.getElementById("wb-card-code").value = nextChild;
+                const hint = document.getElementById("wb-luh-branch-hint");
+                hint.textContent = "正在从 [" + c.code + "] " + c.title + " 长出分支子卡 → 编码 " + nextChild;
+                hint.style.display = "block";
+                document.getElementById("wb-card-branch-cancel").style.display = "inline-block";
+                const titleIn = document.getElementById("wb-card-title");
+                titleIn.scrollIntoView({ behavior: "smooth", block: "center" });
+                titleIn.focus();
+            });
+
+            const addLinkBtn = document.createElement("button");
+            addLinkBtn.type = "button";
+            addLinkBtn.className = "wb-link-btn";
+            addLinkBtn.textContent = "+ 添加关联";
+            addLinkBtn.addEventListener("click", function () { openLinkModal(c); });
+
+            headRight.appendChild(branchBtn);
+            headRight.appendChild(addLinkBtn);
+            head.appendChild(headLeft);
+            head.appendChild(headRight);
+            cardEl.appendChild(head);
+
+            if (c.source) {
+                const srcEl = document.createElement("div");
+                srcEl.className = "wb-zettel-source";
+                srcEl.textContent = "出处：" + c.source;
+                cardEl.appendChild(srcEl);
+            }
+
+            if (c.body) {
+                const bodyEl = document.createElement("div");
+                bodyEl.className = "wb-zettel-body";
+                bodyEl.appendChild(buildLuhmannBodyWithRefs(c.body, codeMap));
+                cardEl.appendChild(bodyEl);
+            }
+
+            // 双向链接区（关联链出 + 反向引用）
+            const validOutLinks = (c.links || []).filter(function (lk) { return idMap.has(lk.targetId); });
+            const inLinks = backlinksMap.get(c.id) || [];
+            if (validOutLinks.length || inLinks.length) {
+                const linksBox = document.createElement("div");
+                linksBox.className = "wb-links-box";
+
+                if (validOutLinks.length) {
+                    const outGrp = document.createElement("div");
+                    outGrp.className = "wb-links-group";
+                    const outLbl = document.createElement("span");
+                    outLbl.className = "wb-links-label";
+                    outLbl.textContent = "关联链出 →";
+                    outGrp.appendChild(outLbl);
+
+                    validOutLinks.forEach(function (lk) {
+                        const tCard = idMap.get(lk.targetId);
+                        const relInfo = LUHMANN_RELATIONS[lk.rel] || LUHMANN_RELATIONS.extend;
+                        const chip = document.createElement("span");
+                        chip.className = "wb-link-chip";
+
+                        const relSp = document.createElement("span");
+                        relSp.className = "wb-link-chip-rel";
+                        relSp.textContent = "[" + relInfo.out + "]";
+
+                        const goBtn = document.createElement("button");
+                        goBtn.type = "button";
+                        goBtn.className = "wb-link-chip-go";
+                        goBtn.textContent = tCard.code + " " + tCard.title;
+                        goBtn.addEventListener("click", function () { jumpToLuhmannCard(tCard.id); });
+
+                        chip.appendChild(relSp);
+                        chip.appendChild(goBtn);
+
+                        if (lk.note) {
+                            const nSp = document.createElement("span");
+                            nSp.className = "wb-link-chip-note";
+                            nSp.textContent = "（" + lk.note + "）";
+                            chip.appendChild(nSp);
+                        }
+
+                        const rmBtn = document.createElement("button");
+                        rmBtn.type = "button";
+                        rmBtn.className = "wb-link-chip-del";
+                        rmBtn.textContent = "×";
+                        rmBtn.title = "解除此关联";
+                        rmBtn.addEventListener("click", function () {
+                            c.links = c.links.filter(function (x) { return !(x.targetId === lk.targetId && x.rel === lk.rel); });
+                            saveState("major");
+                            renderCards();
+                        });
+                        chip.appendChild(rmBtn);
+                        outGrp.appendChild(chip);
+                    });
+                    linksBox.appendChild(outGrp);
+                }
+
+                if (inLinks.length) {
+                    const inGrp = document.createElement("div");
+                    inGrp.className = "wb-links-group";
+                    const inLbl = document.createElement("span");
+                    inLbl.className = "wb-links-label";
+                    inLbl.textContent = "← 反向引用";
+                    inGrp.appendChild(inLbl);
+
+                    inLinks.forEach(function (bk) {
+                        const chip = document.createElement("span");
+                        chip.className = "wb-link-chip";
+
+                        const relSp = document.createElement("span");
+                        relSp.className = "wb-link-chip-rel";
+                        relSp.textContent = bk.relLabel;
+
+                        const goBtn = document.createElement("button");
+                        goBtn.type = "button";
+                        goBtn.className = "wb-link-chip-go";
+                        goBtn.textContent = bk.fromCard.code + " " + bk.fromCard.title;
+                        goBtn.addEventListener("click", function () { jumpToLuhmannCard(bk.fromCard.id); });
+
+                        chip.appendChild(relSp);
+                        chip.appendChild(goBtn);
+                        if (bk.note) {
+                            const nSp = document.createElement("span");
+                            nSp.className = "wb-link-chip-note";
+                            nSp.textContent = "（" + bk.note + "）";
+                            chip.appendChild(nSp);
+                        }
+                        inGrp.appendChild(chip);
+                    });
+                    linksBox.appendChild(inGrp);
+                }
+
+                cardEl.appendChild(linksBox);
+            }
+
+            // 底部：标签 + 操作按钮
             const foot = document.createElement("div");
             foot.className = "wb-zettel-foot";
 
@@ -2580,7 +3450,7 @@
             toBank.textContent = "塞进词库";
             toBank.addEventListener("click", function () {
                 const slot = getActiveSlot();
-                const snippet = "【" + c.title + "】" + c.body;
+                const snippet = "【" + c.code + " " + c.title + "】" + c.body;
                 slot.wordBank = slot.wordBank ? (slot.wordBank + "\n" + snippet) : snippet;
                 document.getElementById("wb-word-bank").value = slot.wordBank;
                 saveState();
@@ -2590,10 +3460,10 @@
             const toNotes = document.createElement("button");
             toNotes.type = "button";
             toNotes.className = "wb-link-btn";
-            toNotes.textContent = "塞进草稿箱";
+            toNotes.textContent = "塞进草稿";
             toNotes.addEventListener("click", function () {
                 const slot = getActiveSlot();
-                const snippet = "【" + c.title + "】\n" + c.body;
+                const snippet = "【" + c.code + " " + c.title + "】\n" + c.body;
                 slot.notes = slot.notes ? (slot.notes + "\n\n" + snippet) : snippet;
                 document.getElementById("wb-notes").value = slot.notes;
                 updateCharCount();
@@ -2601,26 +3471,340 @@
                 showToast("已塞进当前稿件的「大草稿箱」");
             });
 
+            const editBtn = document.createElement("button");
+            editBtn.type = "button";
+            editBtn.className = "wb-link-btn";
+            editBtn.textContent = "编辑";
+            editBtn.addEventListener("click", function () { openEditLuhmannModal(c); });
+
             const del = document.createElement("button");
             del.type = "button";
             del.className = "wb-link-btn danger";
             del.textContent = "删除";
             del.addEventListener("click", function () {
-                if (!confirm("确定删除卡片「" + c.title + "」吗？")) return;
+                if (!confirm("确定删除卢曼卡片「[" + c.code + "] " + c.title + "」吗？")) return;
                 state.global.cards = state.global.cards.filter(function (x) { return x.id !== c.id; });
-                saveState();
+                state.global.cards.forEach(function (x) {
+                    if (Array.isArray(x.links)) {
+                        x.links = x.links.filter(function (lk) { return lk.targetId !== c.id; });
+                    }
+                });
+                saveState("major");
                 renderCards();
             });
 
             actions.appendChild(toBank);
             actions.appendChild(toNotes);
+            actions.appendChild(editBtn);
             actions.appendChild(del);
 
             foot.appendChild(tagsWrap);
             foot.appendChild(actions);
+            cardEl.appendChild(foot);
+            listEl.appendChild(cardEl);
+        });
+    }
 
-            cardEl.appendChild(titleEl);
-            if (c.body) cardEl.appendChild(bodyEl);
+    // ==================== 模式 B：纳博科夫双面索引卡渲染 ====================
+    function getNabokovScopedCards() {
+        const curSlotId = getActiveSlot().id;
+        return state.global.nabokovCards
+            .filter(function (c) {
+                return nabScope === "slot" ? c.slotId === curSlotId : !c.slotId;
+            })
+            .sort(function (a, b) { return (Number(a.order) || 0) - (Number(b.order) || 0); });
+    }
+
+    function getFilteredNabokovCards() {
+        return getNabokovScopedCards().filter(function (c) {
+            if (nabChapterFilter === "__UNFILED__" && c.chapter) return false;
+            if (nabChapterFilter !== "__ALL__" && nabChapterFilter !== "__UNFILED__" && c.chapter !== nabChapterFilter) return false;
+            if (nabCatFilter !== "__ALL__" && c.category !== nabCatFilter) return false;
+            if (nabSearchText) {
+                const hay = [c.title, c.chapter, c.front, c.backTime, c.backLexicon, c.backForeshadow, c.backNote].join(" ").toLowerCase();
+                if (!hay.includes(nabSearchText)) return false;
+            }
+            return true;
+        });
+    }
+
+    function openEditNabokovModal(nc) {
+        editingNabId = nc.id;
+        document.getElementById("wb-enab-cat").value = NABOKOV_CATS[nc.category] ? nc.category : "scene";
+        document.getElementById("wb-enab-chapter").value = nc.chapter || "";
+        document.getElementById("wb-enab-title").value = nc.title || "";
+        document.getElementById("wb-enab-front").value = nc.front || "";
+        document.getElementById("wb-enab-time").value = nc.backTime || "";
+        document.getElementById("wb-enab-lexicon").value = nc.backLexicon || "";
+        document.getElementById("wb-enab-foreshadow").value = nc.backForeshadow || "";
+        document.getElementById("wb-enab-note").value = nc.backNote || "";
+        document.getElementById("wb-edit-nab-modal").classList.add("show");
+    }
+
+    function hasNabBackContent(nc) {
+        return !!(nc.backTime || nc.backLexicon || nc.backForeshadow || nc.backNote);
+    }
+
+    function moveNabCard(list, idx, mode) {
+        if (mode === "up" && idx > 0) {
+            const tmp = list[idx - 1].order;
+            list[idx - 1].order = list[idx].order;
+            list[idx].order = tmp;
+        } else if (mode === "down" && idx < list.length - 1) {
+            const tmp = list[idx + 1].order;
+            list[idx + 1].order = list[idx].order;
+            list[idx].order = tmp;
+        } else if (mode === "top" && idx > 0) {
+            const minOrd = list.reduce(function (m, x) { return Math.min(m, Number(x.order) || 0); }, list[0].order);
+            list[idx].order = minOrd - 1;
+        } else {
+            return;
+        }
+        saveState("major");
+        renderNabokov();
+    }
+
+    function renderNabokov() {
+        document.querySelectorAll("#wb-nab-scope-seg .wb-seg-btn").forEach(function (b) {
+            b.classList.toggle("active", b.dataset.nabscope === nabScope);
+        });
+
+        const scoped = getNabokovScopedCards();
+        const chapBar = document.getElementById("wb-nab-chapterbar");
+        const catBar = document.getElementById("wb-nab-catbar");
+        const listEl = document.getElementById("wb-nab-list");
+
+        // 1. 章节 / 隔板筛选栏
+        const chapSet = new Set();
+        let unfiledCnt = 0;
+        scoped.forEach(function (c) {
+            if (c.chapter) chapSet.add(c.chapter);
+            else unfiledCnt += 1;
+        });
+        if (nabChapterFilter !== "__ALL__" && nabChapterFilter !== "__UNFILED__" && !chapSet.has(nabChapterFilter)) {
+            nabChapterFilter = "__ALL__";
+        }
+
+        chapBar.innerHTML = "";
+        const allChap = document.createElement("button");
+        allChap.type = "button";
+        allChap.className = "wb-tag-pill" + (nabChapterFilter === "__ALL__" ? " active" : "");
+        allChap.textContent = "全部卡片 (" + scoped.length + ")";
+        allChap.addEventListener("click", function () { nabChapterFilter = "__ALL__"; renderNabokov(); });
+        chapBar.appendChild(allChap);
+
+        const unfBtn = document.createElement("button");
+        unfBtn.type = "button";
+        unfBtn.className = "wb-tag-pill" + (nabChapterFilter === "__UNFILED__" ? " active" : "");
+        unfBtn.textContent = "未归位碎片 (" + unfiledCnt + ")";
+        unfBtn.addEventListener("click", function () { nabChapterFilter = "__UNFILED__"; renderNabokov(); });
+        chapBar.appendChild(unfBtn);
+
+        Array.from(chapSet).forEach(function (ch) {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "wb-tag-pill" + (nabChapterFilter === ch ? " active" : "");
+            b.textContent = ch;
+            b.addEventListener("click", function () { nabChapterFilter = ch; renderNabokov(); });
+            chapBar.appendChild(b);
+        });
+
+        // 2. 性质色标筛选栏
+        catBar.innerHTML = "";
+        const allCat = document.createElement("button");
+        allCat.type = "button";
+        allCat.className = "wb-tag-pill" + (nabCatFilter === "__ALL__" ? " active" : "");
+        allCat.textContent = "全部性质";
+        allCat.addEventListener("click", function () { nabCatFilter = "__ALL__"; renderNabokov(); });
+        catBar.appendChild(allCat);
+
+        Object.keys(NABOKOV_CATS).forEach(function (ck) {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.className = "wb-tag-pill" + (nabCatFilter === ck ? " active" : "");
+            b.textContent = NABOKOV_CATS[ck];
+            b.addEventListener("click", function () { nabCatFilter = ck; renderNabokov(); });
+            catBar.appendChild(b);
+        });
+
+        // 3. 卡片列表
+        const filtered = getFilteredNabokovCards();
+        listEl.innerHTML = "";
+        if (!filtered.length) {
+            const empty = document.createElement("div");
+            empty.className = "wb-hint";
+            empty.textContent = scoped.length
+                ? "当前筛选条件下没有纳博科夫卡片。"
+                : (nabScope === "slot" ? "当前稿件的纳博科夫盒还是空的，随时记下一幕非线性碎片吧。" : "全局通用碎片盒还是空的。");
+            listEl.appendChild(empty);
+            return;
+        }
+
+        filtered.forEach(function (nc, idx) {
+            const isFlipped = nabFlippedIds.has(nc.id);
+            const hasBack = hasNabBackContent(nc);
+
+            const cardEl = document.createElement("div");
+            cardEl.className = "wb-nab-card cat-" + nc.category + (isFlipped ? " flipped" : "");
+
+            // 头部：序号 + 性质色标 + 章节 + 标题 + 翻转按钮
+            const head = document.createElement("div");
+            head.className = "wb-zettel-head";
+
+            const left = document.createElement("div");
+            left.className = "wb-zettel-head-left";
+
+            const idxBadge = document.createElement("span");
+            idxBadge.className = "wb-nab-meta-badge";
+            idxBadge.textContent = "#" + (idx + 1);
+
+            const catBadge = document.createElement("span");
+            catBadge.className = "wb-nab-meta-badge";
+            catBadge.textContent = NABOKOV_CATS[nc.category] || "场景";
+
+            left.appendChild(idxBadge);
+            left.appendChild(catBadge);
+
+            if (nc.chapter) {
+                const chBadge = document.createElement("span");
+                chBadge.className = "wb-nab-meta-badge";
+                chBadge.textContent = nc.chapter;
+                left.appendChild(chBadge);
+            }
+
+            const titleEl = document.createElement("span");
+            titleEl.className = "wb-zettel-title";
+            titleEl.textContent = nc.title;
+            left.appendChild(titleEl);
+
+            const flipBtn = document.createElement("button");
+            flipBtn.type = "button";
+            flipBtn.className = "wb-btn wb-btn-sm";
+            flipBtn.innerHTML = isFlipped
+                ? "翻回正面"
+                : ("翻看卡背" + (hasBack ? '<span class="wb-dot" title="卡背已有记录"></span>' : ""));
+            flipBtn.addEventListener("click", function () {
+                if (nabFlippedIds.has(nc.id)) nabFlippedIds.delete(nc.id);
+                else nabFlippedIds.add(nc.id);
+                renderNabokov();
+            });
+
+            head.appendChild(left);
+            head.appendChild(flipBtn);
+            cardEl.appendChild(head);
+
+            // 主体：正面正文 或 卡背控制面板
+            if (!isFlipped) {
+                const frontEl = document.createElement("div");
+                frontEl.className = "wb-zettel-body";
+                frontEl.textContent = nc.front || "（正面暂无正文）";
+                cardEl.appendChild(frontEl);
+            } else {
+                const backEl = document.createElement("div");
+                backEl.className = "wb-nab-back-view";
+                const rows = [
+                    ["时空顺序", nc.backTime],
+                    ["精准备忘", nc.backLexicon],
+                    ["伏笔呼应", nc.backForeshadow],
+                    ["自我审稿批注", nc.backNote]
+                ];
+                let anyRow = false;
+                rows.forEach(function (pair) {
+                    if (!pair[1]) return;
+                    anyRow = true;
+                    const r = document.createElement("div");
+                    r.className = "wb-nab-back-row";
+                    const k = document.createElement("span");
+                    k.className = "wb-nab-back-key";
+                    k.textContent = "✦ " + pair[0];
+                    const v = document.createElement("div");
+                    v.textContent = pair[1];
+                    r.appendChild(k);
+                    r.appendChild(v);
+                    backEl.appendChild(r);
+                });
+                if (!anyRow) {
+                    const emptyBack = document.createElement("div");
+                    emptyBack.className = "wb-hint";
+                    emptyBack.textContent = "卡背目前空白，点右下角「编辑」可补充时空、词库、伏笔或审稿批注。";
+                    backEl.appendChild(emptyBack);
+                }
+                cardEl.appendChild(backEl);
+            }
+
+            // 底部：调序（置顶/↑/↓）+ 操作（塞进草稿/编辑/删除）
+            const foot = document.createElement("div");
+            foot.className = "wb-zettel-foot";
+
+            const orderBtns = document.createElement("div");
+            orderBtns.className = "wb-row";
+
+            const topBtn = document.createElement("button");
+            topBtn.type = "button";
+            topBtn.className = "wb-link-btn";
+            topBtn.textContent = "置顶";
+            topBtn.disabled = idx === 0;
+            topBtn.addEventListener("click", function () { moveNabCard(filtered, idx, "top"); });
+
+            const upBtn = document.createElement("button");
+            upBtn.type = "button";
+            upBtn.className = "wb-link-btn";
+            upBtn.textContent = "↑ 上移";
+            upBtn.disabled = idx === 0;
+            upBtn.addEventListener("click", function () { moveNabCard(filtered, idx, "up"); });
+
+            const dnBtn = document.createElement("button");
+            dnBtn.type = "button";
+            dnBtn.className = "wb-link-btn";
+            dnBtn.textContent = "↓ 下移";
+            dnBtn.disabled = idx === filtered.length - 1;
+            dnBtn.addEventListener("click", function () { moveNabCard(filtered, idx, "down"); });
+
+            orderBtns.appendChild(topBtn);
+            orderBtns.appendChild(upBtn);
+            orderBtns.appendChild(dnBtn);
+
+            const actBtns = document.createElement("div");
+            actBtns.className = "wb-row";
+
+            const toDraft = document.createElement("button");
+            toDraft.type = "button";
+            toDraft.className = "wb-link-btn";
+            toDraft.textContent = "塞进草稿";
+            toDraft.addEventListener("click", function () {
+                const slot = getActiveSlot();
+                const snippet = "【" + nc.title + "】\n" + (nc.front || "");
+                slot.notes = slot.notes ? (slot.notes + "\n\n" + snippet) : snippet;
+                document.getElementById("wb-notes").value = slot.notes;
+                updateCharCount();
+                saveState();
+                showToast("已塞进当前稿件的「大草稿箱」");
+            });
+
+            const editBtn = document.createElement("button");
+            editBtn.type = "button";
+            editBtn.className = "wb-link-btn";
+            editBtn.textContent = "编辑";
+            editBtn.addEventListener("click", function () { openEditNabokovModal(nc); });
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "wb-link-btn danger";
+            delBtn.textContent = "删除";
+            delBtn.addEventListener("click", function () {
+                if (!confirm("确定删除纳博科夫卡片「" + nc.title + "」吗？")) return;
+                state.global.nabokovCards = state.global.nabokovCards.filter(function (x) { return x.id !== nc.id; });
+                nabFlippedIds.delete(nc.id);
+                saveState("major");
+                renderNabokov();
+            });
+
+            actBtns.appendChild(toDraft);
+            actBtns.appendChild(editBtn);
+            actBtns.appendChild(delBtn);
+
+            foot.appendChild(orderBtns);
+            foot.appendChild(actBtns);
             cardEl.appendChild(foot);
             listEl.appendChild(cardEl);
         });
@@ -2867,17 +4051,61 @@
     }
 
     function formatCardsLines() {
-        const lines = ["========== 灵感卡片盒（共 " + state.global.cards.length + " 张） =========="];
-        if (!state.global.cards.length) lines.push("（空）");
+        const sorted = state.global.cards.slice().sort(function (a, b) { return compareFolgezettel(a.code, b.code); });
+        const idMap = new Map();
+        sorted.forEach(function (c) { idMap.set(c.id, c); });
+        const lines = ["========== 卢曼卡片盒（共 " + sorted.length + " 张） =========="];
+        if (!sorted.length) lines.push("（空）");
         else {
-            state.global.cards.forEach(function (c, i) {
-                lines.push("\n" + (i + 1) + ". " + c.title);
+            sorted.forEach(function (c) {
+                const tInfo = LUHMANN_TYPES[c.type] || LUHMANN_TYPES.permanent;
+                lines.push("\n[" + c.code + "] [" + tInfo.label + "] " + c.title);
+                if (c.source) lines.push("   出处：" + c.source);
                 if (c.tags && c.tags.length) lines.push("   标签：" + c.tags.map(function (t) { return "#" + t; }).join(" "));
-                if (c.createdAt) lines.push("   时间：" + c.createdAt);
-                lines.push("   " + (c.body || "").replace(/\n/g, "\n   "));
+                if (c.body) lines.push("   " + c.body.replace(/\n/g, "\n   "));
+                const outLinks = (c.links || []).filter(function (lk) { return idMap.has(lk.targetId); });
+                if (outLinks.length) {
+                    const txt = outLinks.map(function (lk) {
+                        const tc = idMap.get(lk.targetId);
+                        const rel = (LUHMANN_RELATIONS[lk.rel] || LUHMANN_RELATIONS.extend).out;
+                        return "[" + rel + "] " + tc.code + " " + tc.title + (lk.note ? "（" + lk.note + "）" : "");
+                    }).join("；");
+                    lines.push("   关联链出：" + txt);
+                }
             });
         }
         return lines;
+    }
+
+    function formatNabokovLines(list, includeBack, titleLabel) {
+        const lines = ["========== " + (titleLabel || "纳博科夫盒") + "（共 " + list.length + " 张） =========="];
+        if (!list.length) {
+            lines.push("（空）");
+            return lines;
+        }
+        list.forEach(function (nc, i) {
+            const catLabel = NABOKOV_CATS[nc.category] || "场景";
+            const chapLabel = nc.chapter ? (" · " + nc.chapter) : "";
+            lines.push("\n--- " + (i + 1) + ". [" + catLabel + chapLabel + "] " + nc.title + " ---");
+            lines.push(nc.front || "（空）");
+            if (includeBack && hasNabBackContent(nc)) {
+                lines.push("[卡背控制面板]");
+                if (nc.backTime) lines.push("  · 时空顺序：" + nc.backTime);
+                if (nc.backLexicon) lines.push("  · 精准备忘：" + nc.backLexicon);
+                if (nc.backForeshadow) lines.push("  · 伏笔呼应：" + nc.backForeshadow);
+                if (nc.backNote) lines.push("  · 自我审稿批注：" + nc.backNote);
+            }
+        });
+        return lines;
+    }
+
+    function exportNabokovTxt(includeBack) {
+        const list = getFilteredNabokovCards();
+        const scopeName = nabScope === "slot" ? safeFileName(getActiveSlot().title) : "全局通用";
+        const suffix = includeBack ? "拼合含背面" : "拼合正文";
+        const content = formatNabokovLines(list, includeBack, "纳博科夫盒 · " + scopeName).join("\n");
+        downloadFile("蛾的写字台_纳博科夫_" + scopeName + "_" + suffix + "_" + todayDateStr() + ".txt", content);
+        showToast(includeBack ? "已按当前卡序拼合导出（含卡背）" : "已按当前卡序拼合导出正文");
     }
 
     function formatLedgerLines() {
@@ -2912,7 +4140,12 @@
     function exportArchiveTxt() { downloadFile("蛾的写字台_旧手稿堆_" + todayDateStr() + ".txt", formatArchiveLines().join("\n")); }
     function exportGlobalTxt() {
         const all = ["《蛾的写字台》全局抽屉汇总导出（" + nowDateTimeStr() + "）\n"]
-            .concat(formatCardsLines(), ["\n"], formatLedgerLines(), ["\n"], formatArchiveLines());
+            .concat(
+                formatCardsLines(), ["\n"],
+                formatNabokovLines(state.global.nabokovCards, true, "纳博科夫盒（全部卡片）"), ["\n"],
+                formatLedgerLines(), ["\n"],
+                formatArchiveLines()
+            );
         downloadFile("蛾的写字台_全局抽屉_" + todayDateStr() + ".txt", all.join("\n"));
     }
 

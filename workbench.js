@@ -1,6 +1,6 @@
 /* =====================================================================
-   《蛾的写字台 / The Secrétaire of Dustymoth》v3.0 工作台引擎（workbench.js）
-   v3.0 更新：灵感卡片盒升级为「卢曼卡片盒（分支编码+有类型双向链接）」与「纳博科夫盒（正反双面索引卡+调序洗牌拼合导出）」双模式
+   《蛾的写字台 / The Secrétaire of Dustymoth》v3.2 工作台引擎（workbench.js）
+   v3.2 更新：文案精简为「休息」；修复删字后配额归零、截稿日提前被旧计划盖住、删槽位致纳博科夫卡变孤儿、重复归档、切稿丢暂停计时/记错稿、合库后调序失效及卢曼重码冲突
    v2.4 返修更新：
    1. 字数分配与计时器联动：主页与计时器下方实时显示「还需要工作 X 个 X 分钟」
       （支持在弹窗或计时器档位 5m/10m/15m/25m 随时切换并即时重算）
@@ -201,10 +201,14 @@
             title: title || "委托 / 稿件 1",
             deadline: "",
             archivedAt: "",
+            archivedRecordId: "",
             stage: "draft",
             targetWords: 0,
             currentWords: 0,
+            dailyBaseDate: todayDateStr(),
+            dailyBaseWords: 0,
             planDays: 0,
+            planEndDate: "",
             speedPer15: 500,
             blockMin: 15,
             roughChecks: normalizeBoolArray(null, ROUGH_CHECK_ITEMS.length),
@@ -229,10 +233,16 @@
             s.deadline = raw.deadline.length === 10 ? (raw.deadline + "T23:59") : raw.deadline;
         }
         s.archivedAt = raw.archivedAt ? String(raw.archivedAt) : "";
+        s.archivedRecordId = raw.archivedRecordId ? String(raw.archivedRecordId) : "";
         s.stage = STAGE_INFO[raw.stage] ? raw.stage : "draft";
         s.targetWords = Math.max(0, Number(raw.targetWords) || 0);
         s.currentWords = Math.max(0, Number(raw.currentWords) || 0);
+        s.dailyBaseDate = raw.dailyBaseDate ? String(raw.dailyBaseDate) : "";
+        s.dailyBaseWords = (raw.dailyBaseDate && typeof raw.dailyBaseWords !== "undefined")
+            ? Math.max(0, Number(raw.dailyBaseWords) || 0)
+            : s.currentWords;
         s.planDays = Math.max(0, Number(raw.planDays) || 0);
+        s.planEndDate = raw.planEndDate ? String(raw.planEndDate) : "";
         s.speedPer15 = Math.max(1, Number(raw.speedPer15) || 500);
         s.blockMin = VALID_BLOCKS.includes(Number(raw.blockMin)) ? Number(raw.blockMin) : 15;
         s.roughChecks = normalizeBoolArray(raw.roughChecks, ROUGH_CHECK_ITEMS.length);
@@ -448,6 +458,8 @@
     let timerEndTimestamp = null;
     let timerInterval = null;
     let lastFinishedMinutes = timerPresetMin;
+    let checkinSlotId = null;
+    let pendingUnloggedFocusMin = 0;
 
     function getActiveSlot() {
         let slot = state.slots.find(function (s) { return s.id === state.activeSlotId; });
@@ -456,6 +468,33 @@
             state.activeSlotId = slot.id;
         }
         return slot;
+    }
+
+    // 将绑定到已删除/已清空槽位的纳博科夫卡安全迁移到「全局通用」，杜绝幽灵数据
+    function rescueSlotNabokovCards(deletedSlotId, fallbackChapter) {
+        let moved = 0;
+        state.global.nabokovCards.forEach(function (nc) {
+            if (nc.slotId === deletedSlotId) {
+                nc.slotId = "";
+                if (!nc.chapter && fallbackChapter) {
+                    nc.chapter = fallbackChapter;
+                }
+                moved += 1;
+            }
+        });
+        return moved;
+    }
+
+    function rescueOrphanedNabokovCards() {
+        const validIds = new Set(state.slots.map(function (s) { return s.id; }));
+        let moved = 0;
+        state.global.nabokovCards.forEach(function (nc) {
+            if (nc.slotId && !validIds.has(nc.slotId)) {
+                nc.slotId = "";
+                moved += 1;
+            }
+        });
+        return moved;
     }
 
     function ensureTodayStats() {
@@ -614,51 +653,154 @@
         return " [剩" + days + "天]";
     }
 
-    function calcDaysToDeadline(dtStr) {
-        const target = parseDeadlineDate(dtStr);
-        if (!target) return 0;
-        const diffMs = target.getTime() - Date.now();
-        if (diffMs <= 0) return 1;
-        return Math.max(1, Math.ceil(diffMs / (1000 * 60 * 60 * 24)));
+    function parseDateStrLocal(dateStr) {
+        if (!dateStr || typeof dateStr !== "string") return null;
+        const parts = dateStr.split("-");
+        if (parts.length !== 3) return null;
+        const d = new Date(Number(parts[0]), Number(parts[1]) - 1, Number(parts[2]));
+        return isNaN(d.getTime()) ? null : d;
     }
 
-    // 统一计算字数配额与专注块数量
+    function formatDateLocal(d) {
+        const y = d.getFullYear();
+        const m = String(d.getMonth() + 1).padStart(2, "0");
+        const day = String(d.getDate()).padStart(2, "0");
+        return y + "-" + m + "-" + day;
+    }
+
+    function addDaysToDateStr(dateStr, deltaDays) {
+        const d = parseDateStrLocal(dateStr) || new Date();
+        const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (Number(deltaDays) || 0));
+        return formatDateLocal(next);
+    }
+
+    function diffCalendarDays(fromDateStr, toDateStr) {
+        const a = parseDateStrLocal(fromDateStr);
+        const b = parseDateStrLocal(toDateStr);
+        if (!a || !b) return 0;
+        return Math.round((b.getTime() - a.getTime()) / (1000 * 60 * 60 * 24));
+    }
+
+    function getDeadlineCalendarDateStr(dtStr) {
+        const target = parseDeadlineDate(dtStr);
+        if (!target) return "";
+        // 若截稿时间恰好填在 00:00，按前一天 23:59 计，避免多算一天幽灵工作日
+        const adjusted = (target.getHours() === 0 && target.getMinutes() === 0)
+            ? new Date(target.getTime() - 60000)
+            : target;
+        return formatDateLocal(adjusted);
+    }
+
+    // 按自然日计算距截稿日包含今天在内的剩余工作天数（当天内稳定不变，不会中途突变）
+    function calcDaysToDeadline(dtStr) {
+        const ddlDay = getDeadlineCalendarDateStr(dtStr);
+        if (!ddlDay) return 0;
+        const diff = diffCalendarDays(todayDateStr(), ddlDay);
+        if (diff <= 0) return 1;
+        return diff + 1;
+    }
+
+    function calcRemainingPlanDays(slot) {
+        const ddlDays = calcDaysToDeadline(slot.deadline);
+        let planRem = 0;
+        if (slot.planEndDate) {
+            const diff = diffCalendarDays(todayDateStr(), slot.planEndDate);
+            planRem = Math.max(1, diff + 1);
+        } else if (slot.planDays > 0) {
+            planRem = slot.planDays;
+        }
+        if (planRem > 0 && ddlDays > 0) {
+            return Math.min(planRem, ddlDays);
+        }
+        return planRem > 0 ? planRem : ddlDays;
+    }
+
+    // 锁定每日起始字数基线：跨自然日自动把昨日收工总字数记为今日起点
+    function ensureDailyBaseline(slot) {
+        const td = todayDateStr();
+        let changed = false;
+        if (slot.dailyBaseDate !== td) {
+            slot.dailyBaseDate = td;
+            slot.dailyBaseWords = Math.max(0, Number(slot.currentWords) || 0);
+            changed = true;
+        }
+        if (slot.planDays > 0 && !slot.planEndDate) {
+            slot.planEndDate = addDaysToDateStr(td, slot.planDays - 1);
+            changed = true;
+        }
+        if (changed) {
+            try {
+                localStorage.setItem(STORAGE_KEY_V2, JSON.stringify(state));
+            } catch (e) { /* 静默忽略 */ }
+        }
+    }
+
+    // 统一计算字数配额与专注块数量（以今日起始字数为锚点，写完今日配额即提示休息）
     function calcWorkloadMetrics(slot) {
+        ensureDailyBaseline(slot);
         const target = Math.max(0, Number(slot.targetWords) || 0);
         const current = Math.max(0, Number(slot.currentWords) || 0);
         const remain = Math.max(0, target - current);
+        const rawDailyBase = Math.max(0, Number(slot.dailyBaseWords) || 0);
+        // 若删改字数或修正输错导致当前字数低于今日起始字数，自动回退基准防止出现「还需写 0 字」
+        const dailyBase = Math.min(rawDailyBase, current);
+        const startRemain = Math.max(0, target - dailyBase);
+        const writtenToday = Math.max(0, current - dailyBase);
+
         const speed15 = Math.max(1, Number(slot.speedPer15) || 500);
         const blockMin = VALID_BLOCKS.includes(Number(slot.blockMin)) ? Number(slot.blockMin) : timerPresetMin;
         const speedPerMin = speed15 / 15;
         const wordsPerBlock = Math.max(1, speedPerMin * blockMin);
 
-        const deadlineDate = parseDeadlineDate(slot.deadline);
-        const urgent24h = !!(deadlineDate && (deadlineDate.getTime() - Date.now() <= 24 * 60 * 60 * 1000));
-        const days = slot.planDays > 0 ? slot.planDays : calcDaysToDeadline(slot.deadline);
+        const ddlDay = getDeadlineCalendarDateStr(slot.deadline);
+        const isDeadlineTodayOrOverdue = !!(ddlDay && diffCalendarDays(todayDateStr(), ddlDay) <= 0);
+        const days = calcRemainingPlanDays(slot);
+        const isFinalDay = days === 1 && (!!slot.planEndDate || slot.planDays === 1 || isDeadlineTodayOrOverdue);
+        const hasPlan = days > 0;
 
         const totalBlocks = remain > 0 ? Math.max(1, Math.ceil(remain / wordsPerBlock)) : 0;
-        let dailyWords = 0;
-        let dailyBlocks = 0;
-        if (remain > 0) {
-            if (urgent24h) {
-                dailyWords = remain;
-                dailyBlocks = totalBlocks;
-            } else if (days > 0) {
-                dailyWords = Math.ceil(remain / days);
-                dailyBlocks = Math.max(1, Math.ceil(dailyWords / wordsPerBlock));
+
+        let dailyTarget = 0;
+        let todayRemain = 0;
+        let todayBlocks = 0;
+        let todayDone = false;
+        let todayOver = 0;
+
+        if (target > 0 && hasPlan) {
+            if (isFinalDay) {
+                dailyTarget = startRemain;
+                todayRemain = remain;
+                todayBlocks = totalBlocks;
+            } else if (startRemain > 0) {
+                dailyTarget = Math.ceil(startRemain / days);
+                todayRemain = Math.max(0, dailyTarget - writtenToday);
+                if (remain > 0 && todayRemain === 0) {
+                    todayDone = true;
+                    todayOver = Math.max(0, writtenToday - dailyTarget);
+                } else if (todayRemain > 0) {
+                    todayBlocks = Math.max(1, Math.ceil(todayRemain / wordsPerBlock));
+                }
             }
         }
+
         return {
             target: target,
             current: current,
             remain: remain,
+            dailyBase: dailyBase,
+            writtenToday: writtenToday,
             speed15: speed15,
             blockMin: blockMin,
-            urgent24h: urgent24h,
+            isFinalDay: isFinalDay,
+            isDeadlineTodayOrOverdue: isDeadlineTodayOrOverdue,
+            hasPlan: hasPlan,
             days: days,
             totalBlocks: totalBlocks,
-            dailyWords: dailyWords,
-            dailyBlocks: dailyBlocks
+            dailyTarget: dailyTarget,
+            todayRemain: todayRemain,
+            todayBlocks: todayBlocks,
+            todayDone: todayDone,
+            todayOver: todayOver
         };
     }
 
@@ -716,17 +858,19 @@
 
     function syncTimerPresetTo(mins, keepRunning) {
         const validMin = VALID_BLOCKS.includes(Number(mins)) ? Number(mins) : 15;
+        const isMidSession = !!timerInterval || (timerRemainSec > 0 && timerRemainSec < timerTotalSec);
+        if (keepRunning && isMidSession) {
+            return;
+        }
         timerPresetMin = validMin;
         document.querySelectorAll(".wb-preset-link").forEach(function (b) {
             b.classList.toggle("active", Number(b.dataset.min) === validMin);
         });
-        if (!keepRunning || !timerInterval) {
-            stopTimer();
-            timerTotalSec = validMin * 60;
-            timerRemainSec = timerTotalSec;
-            lastFinishedMinutes = validMin;
-            updateTimerUI();
-        }
+        stopTimer();
+        timerTotalSec = validMin * 60;
+        timerRemainSec = timerTotalSec;
+        lastFinishedMinutes = validMin;
+        updateTimerUI();
     }
 
     // ==================== 构建界面 ====================
@@ -809,6 +953,7 @@
             '  <!-- 专注结束后弹出的非阻塞打卡抽屉 -->' +
             '  <div id="wb-encourage-box" class="wb-checkin-drawer">' +
             '    <div id="wb-encourage-quote" class="wb-encourage-quote"></div>' +
+            '    <div id="wb-checkin-slot-hint" class="wb-hint" style="font-weight:600;color:var(--ink-secondary);"></div>' +
             '    <div class="wb-row">' +
             '      <span class="wb-hint">上轮总字数</span>' +
             '      <input type="number" min="0" id="wb-checkin-prev" class="wb-inline-num" placeholder="0" title="默认填入上轮已写字数，也可手动修正">' +
@@ -1151,6 +1296,13 @@
             '<div class="wb-modal">' +
             '  <h3 class="wb-modal-title">写作配额计算</h3>' +
             '  <div><span class="wb-sub-label">总共目标字数（字）</span><input type="number" min="0" id="wb-q-target" class="wb-input" placeholder="如 5000"></div>' +
+            '  <div>' +
+            '    <div class="wb-row" style="justify-content:space-between;margin-bottom:4px;">' +
+            '      <span class="wb-sub-label" style="margin:0;">今日起始字数（用来判断今天已写多少字，跨日自动更新）</span>' +
+            '      <button type="button" class="wb-link-btn accent" id="wb-q-base-reset">设为当前已写</button>' +
+            '    </div>' +
+            '    <input type="number" min="0" id="wb-q-base" class="wb-input" placeholder="如 0">' +
+            '  </div>' +
             '  <div><span class="wb-sub-label">我的平均时速（每 15 分钟大约能写多少字，如 500）</span><input type="number" min="1" id="wb-q-speed" class="wb-input" placeholder="500"></div>' +
             '  <div class="wb-row">' +
             '    <div style="flex:1;"><span class="wb-sub-label">计划分几天写完（留空按截稿日）</span><input type="number" min="0" id="wb-q-days" class="wb-input" placeholder="自动按截稿日"></div>' +
@@ -1318,11 +1470,15 @@
             tplSelect.appendChild(opt);
         });
 
+        if (rescueOrphanedNabokovCards() > 0) {
+            saveState(false);
+        }
         bindEvents();
         renderAll();
         setInterval(function () {
             renderDeadline();
             renderSlotSelector();
+            renderProgress();
         }, 60000);
     }
 
@@ -1364,17 +1520,31 @@
                 return;
             }
             const slot = getActiveSlot();
-            if (!confirm("确定要删除「" + slot.title + "」的全部记录吗？删除后无法撤销。")) return;
+            const boundNab = state.global.nabokovCards.filter(function (nc) { return nc.slotId === slot.id; }).length;
+            const extraMsg = boundNab > 0 ? ("\n（该稿件专属的 " + boundNab + " 张纳博科夫卡会自动保留并移入「全局通用」盒）") : "";
+            if (!confirm("确定要删除「" + slot.title + "」的全部记录吗？删除后无法撤销。" + extraMsg)) return;
+            rescueSlotNabokovCards(slot.id, slot.title);
             state.slots = state.slots.filter(function (s) { return s.id !== slot.id; });
             state.activeSlotId = state.slots[0].id;
             hideTemplateConfirm();
-            saveState();
+            saveState("major");
             renderAll();
+            if (boundNab > 0) {
+                showToast("已删除槽位，原专属的 " + boundNab + " 张纳博科夫卡已移入「全局通用」");
+            }
         });
 
-        // 完稿归档 / 手动补录 / 编辑旧手稿
+        // 完稿归档 / 修改已有归档 / 手动补录 / 编辑旧手稿
         document.getElementById("wb-slot-archive").addEventListener("click", function () {
-            openArchiveModal("slot", getActiveSlot());
+            const slot = getActiveSlot();
+            if (slot.archivedAt && slot.archivedRecordId) {
+                const existingRec = state.global.archive.find(function (a) { return a.id === slot.archivedRecordId; });
+                if (existingRec) {
+                    openArchiveModal("edit", existingRec);
+                    return;
+                }
+            }
+            openArchiveModal("slot", slot);
         });
         document.getElementById("wb-archive-manual-btn").addEventListener("click", function () {
             openArchiveModal("manual", null);
@@ -1404,17 +1574,28 @@
                     target.finishedAt = finishedAt;
                     target.note = note;
                 }
+                // 同步更新仍保留在桌面上的对应归档槽位的日期显示
+                state.slots.forEach(function (s) {
+                    if (s.archivedRecordId === editingArchiveId && s.archivedAt) {
+                        if (!s.archivedAt.startsWith(finishedAt)) {
+                            s.archivedAt = finishedAt;
+                        }
+                    }
+                });
                 editingArchiveId = null;
                 archivingSlotId = null;
                 saveState("major");
                 document.getElementById("wb-archive-modal").classList.remove("show");
+                renderDeadline();
+                renderProgress();
                 renderArchive();
                 showToast("已更新旧手稿记录与字数");
                 return;
             }
 
+            const newArcId = uid("arc");
             state.global.archive.unshift({
-                id: uid("arc"),
+                id: newArcId,
                 title: title,
                 client: client,
                 tags: tags,
@@ -1424,6 +1605,7 @@
             });
 
             if (shouldClearSlot) {
+                const movedNab = rescueSlotNabokovCards(archivingSlotId, title);
                 if (state.slots.length > 1) {
                     state.slots = state.slots.filter(function (s) { return s.id !== archivingSlotId; });
                     state.activeSlotId = state.slots[0].id;
@@ -1437,11 +1619,14 @@
                 saveState("major");
                 document.getElementById("wb-archive-modal").classList.remove("show");
                 renderAll();
-                showToast("已收入「旧手稿堆」并清空当前槽位（+" + fmtNum(words) + " 字）");
+                showToast(movedNab > 0
+                    ? ("已归档并清空槽位，原 " + movedNab + " 张纳博科夫卡已移入「全局通用」")
+                    : ("已收入「旧手稿堆」并清空当前槽位（+" + fmtNum(words) + " 字）"));
             } else {
                 if (archivingSlotId) {
                     const keptSlot = state.slots.find(function (s) { return s.id === archivingSlotId; });
                     if (keptSlot) {
+                        keptSlot.archivedRecordId = newArcId;
                         if (finishedAt === todayDateStr()) {
                             const nowD = new Date();
                             const hh = String(nowD.getHours()).padStart(2, "0");
@@ -1466,16 +1651,30 @@
         document.getElementById("wb-deadline").addEventListener("change", function (e) {
             const slot = getActiveSlot();
             slot.deadline = e.target.value;
-            if (slot.archivedAt) slot.archivedAt = "";
+            if (slot.archivedAt) {
+                slot.archivedAt = "";
+                slot.archivedRecordId = "";
+            }
+            const newDdlDay = getDeadlineCalendarDateStr(slot.deadline);
+            let planReset = false;
+            if (newDdlDay && slot.planEndDate && diffCalendarDays(newDdlDay, slot.planEndDate) > 0) {
+                slot.planDays = 0;
+                slot.planEndDate = "";
+                planReset = true;
+            }
             saveState();
             renderSlotSelector();
             renderDeadline();
             renderProgress();
+            if (planReset) {
+                showToast("截稿日已提前，每日配额已按新截稿日重算");
+            }
         });
 
         document.getElementById("wb-unarchive-slot").addEventListener("click", function () {
             const slot = getActiveSlot();
             slot.archivedAt = "";
+            slot.archivedRecordId = "";
             saveState();
             renderSlotSelector();
             renderDeadline();
@@ -1517,7 +1716,12 @@
 
         document.getElementById("wb-current-words").addEventListener("input", function (e) {
             const slot = getActiveSlot();
-            slot.currentWords = Math.max(0, Number(e.target.value) || 0);
+            const val = Math.max(0, Number(e.target.value) || 0);
+            slot.currentWords = val;
+            if (slot.targetWords <= 0) {
+                slot.dailyBaseDate = todayDateStr();
+                slot.dailyBaseWords = val;
+            }
             saveState();
             renderProgress();
         });
@@ -1527,27 +1731,37 @@
         document.getElementById("wb-q-close").addEventListener("click", function () {
             document.getElementById("wb-quota-modal").classList.remove("show");
         });
-        ["wb-q-target", "wb-q-speed", "wb-q-days", "wb-q-block"].forEach(function (id) {
+        ["wb-q-target", "wb-q-base", "wb-q-speed", "wb-q-days", "wb-q-block"].forEach(function (id) {
             const el = document.getElementById(id);
             el.addEventListener("input", updateQuotaPreview);
             el.addEventListener("change", updateQuotaPreview);
         });
+        document.getElementById("wb-q-base-reset").addEventListener("click", function () {
+            const slot = getActiveSlot();
+            document.getElementById("wb-q-base").value = Math.max(0, Number(slot.currentWords) || 0);
+            updateQuotaPreview();
+        });
         document.getElementById("wb-q-apply").addEventListener("click", function () {
             const slot = getActiveSlot();
             const t = Math.max(0, Number(document.getElementById("wb-q-target").value) || 0);
+            const baseRaw = document.getElementById("wb-q-base").value.trim();
+            const baseVal = baseRaw === "" ? Math.max(0, Number(slot.currentWords) || 0) : Math.max(0, Number(baseRaw) || 0);
             const sp = Math.max(1, Number(document.getElementById("wb-q-speed").value) || 500);
             const d = Math.max(0, Number(document.getElementById("wb-q-days").value) || 0);
             const blk = Number(document.getElementById("wb-q-block").value) || 15;
             slot.targetWords = t;
+            slot.dailyBaseDate = todayDateStr();
+            slot.dailyBaseWords = baseVal;
             slot.speedPer15 = sp;
             slot.planDays = d;
+            slot.planEndDate = d > 0 ? addDaysToDateStr(todayDateStr(), d - 1) : "";
             slot.blockMin = VALID_BLOCKS.includes(blk) ? blk : 15;
             syncTimerPresetTo(slot.blockMin, true);
             saveState();
             document.getElementById("wb-target-words").value = t || "";
             renderProgress();
             document.getElementById("wb-quota-modal").classList.remove("show");
-            showToast("已应用配额计划并同步计时器档位");
+            showToast("已应用配额计划并锁定今日基准");
         });
 
         // 页签切换
@@ -1711,9 +1925,28 @@
             renderProgress();
         });
 
+        function flushPendingUnloggedFocus() {
+            if (pendingUnloggedFocusMin > 0) {
+                const targetSlot = state.slots.find(function (s) { return s.id === checkinSlotId; }) || getActiveSlot();
+                state.global.ledger.unshift({
+                    id: uid("log"),
+                    date: todayDateStr(),
+                    words: 0,
+                    minutes: pendingUnloggedFocusMin,
+                    note: "专注 " + pendingUnloggedFocusMin + " 分钟（自动记录时长 · " + targetSlot.title + "）",
+                    source: "timer"
+                });
+                pendingUnloggedFocusMin = 0;
+                checkinSlotId = null;
+                saveState(false);
+                renderLedger();
+            }
+        }
+
         // 顶部常驻专注计时器（切换档位即时重算「还需工作 X 个 X 分钟」）
         document.querySelectorAll(".wb-preset-link").forEach(function (btn) {
             btn.addEventListener("click", function () {
+                flushPendingUnloggedFocus();
                 const mins = Number(btn.dataset.min) || 15;
                 const slot = getActiveSlot();
                 slot.blockMin = mins;
@@ -1728,6 +1961,7 @@
             if (timerInterval) {
                 stopTimer();
             } else {
+                flushPendingUnloggedFocus();
                 if (timerRemainSec <= 0) timerRemainSec = timerTotalSec;
                 lastFinishedMinutes = Math.max(1, Math.round(timerTotalSec / 60));
                 timerEndTimestamp = Date.now() + timerRemainSec * 1000;
@@ -1752,6 +1986,7 @@
         });
 
         document.getElementById("wb-timer-reset").addEventListener("click", function () {
+            flushPendingUnloggedFocus();
             stopTimer();
             timerRemainSec = timerTotalSec;
             document.getElementById("wb-encourage-box").classList.remove("show");
@@ -1781,50 +2016,58 @@
             const diff = nowWords - prevWords;
             const gainedWords = Math.max(0, diff);
             const syncToSlot = document.getElementById("wb-checkin-sync").checked;
-            const slot = getActiveSlot();
+            const slot = state.slots.find(function (s) { return s.id === checkinSlotId; }) || getActiveSlot();
+            const minsLogged = pendingUnloggedFocusMin || lastFinishedMinutes;
 
             const noteText = diff < 0
-                ? ("专注 " + lastFinishedMinutes + " 分钟（" + slot.title + " · 精简 " + fmtNum(Math.abs(diff)) + " 字）")
-                : ("专注 " + lastFinishedMinutes + " 分钟（" + slot.title + "）");
+                ? ("专注 " + minsLogged + " 分钟（" + slot.title + " · 精简 " + fmtNum(Math.abs(diff)) + " 字）")
+                : ("专注 " + minsLogged + " 分钟（" + slot.title + "）");
 
             state.global.ledger.unshift({
                 id: uid("log"),
                 date: todayDateStr(),
                 words: gainedWords,
-                minutes: lastFinishedMinutes,
+                minutes: minsLogged,
                 note: noteText,
                 source: "timer"
             });
 
             if (syncToSlot) {
                 slot.currentWords = nowWords;
-                document.getElementById("wb-current-words").value = nowWords || "";
-                renderProgress();
+                if (slot.id === getActiveSlot().id) {
+                    document.getElementById("wb-current-words").value = nowWords || "";
+                    renderProgress();
+                }
             }
 
+            pendingUnloggedFocusMin = 0;
+            checkinSlotId = null;
             nowInput.value = "";
             document.getElementById("wb-encourage-box").classList.remove("show");
             saveState("major");
             renderLedger();
             if (diff > 0) {
-                showToast("已记入手账（本轮 +" + fmtNum(diff) + " 字）");
+                showToast("已记入手账（" + slot.title + " · 本轮 +" + fmtNum(diff) + " 字）");
             } else if (diff < 0) {
-                showToast("已记入手账（精简 " + fmtNum(Math.abs(diff)) + " 字，已更新总字数）");
+                showToast("已记入手账（" + slot.title + " · 精简 " + fmtNum(Math.abs(diff)) + " 字）");
             } else {
                 showToast("已记入手账（本轮 +0 字）");
             }
         });
 
         document.getElementById("wb-checkin-skip").addEventListener("click", function () {
-            const slot = getActiveSlot();
+            const slot = state.slots.find(function (s) { return s.id === checkinSlotId; }) || getActiveSlot();
+            const minsLogged = pendingUnloggedFocusMin || lastFinishedMinutes;
             state.global.ledger.unshift({
                 id: uid("log"),
                 date: todayDateStr(),
                 words: 0,
-                minutes: lastFinishedMinutes,
-                note: "专注 " + lastFinishedMinutes + " 分钟（未记字数 · " + slot.title + "）",
+                minutes: minsLogged,
+                note: "专注 " + minsLogged + " 分钟（未记字数 · " + slot.title + "）",
                 source: "timer"
             });
+            pendingUnloggedFocusMin = 0;
+            checkinSlotId = null;
             document.getElementById("wb-checkin-now").value = "";
             document.getElementById("wb-encourage-box").classList.remove("show");
             saveState();
@@ -1867,6 +2110,14 @@
                 return;
             }
             const code = codeEl.value.trim() || getNextTopCode(state.global.cards);
+            const dupCard = state.global.cards.find(function (c) {
+                return String(c.code || "").trim().toLowerCase() === code.toLowerCase();
+            });
+            if (dupCard) {
+                showToast("编码「" + code + "」已被「" + dupCard.title + "」占用，请换一个编码");
+                codeEl.focus();
+                return;
+            }
             const tags = tagsEl.value.trim() ? tagsEl.value.trim().split(/\s+/).filter(Boolean) : [];
             const newCard = {
                 id: uid("card"),
@@ -1947,7 +2198,16 @@
             if (!editingLuhmannId) return;
             const c = state.global.cards.find(function (x) { return x.id === editingLuhmannId; });
             if (c) {
-                c.code = document.getElementById("wb-eluh-code").value.trim() || c.code;
+                const newCode = document.getElementById("wb-eluh-code").value.trim() || c.code;
+                const dupCard = state.global.cards.find(function (x) {
+                    return x.id !== c.id && String(x.code || "").trim().toLowerCase() === newCode.toLowerCase();
+                });
+                if (dupCard) {
+                    showToast("编码「" + newCode + "」已被其他卡片占用，请换一个编码");
+                    document.getElementById("wb-eluh-code").focus();
+                    return;
+                }
+                c.code = newCode;
                 c.type = LUHMANN_TYPES[document.getElementById("wb-eluh-type").value] ? document.getElementById("wb-eluh-type").value : "permanent";
                 c.title = document.getElementById("wb-eluh-title").value.trim() || "未命名卡片";
                 c.source = document.getElementById("wb-eluh-source").value.trim();
@@ -2029,6 +2289,7 @@
         });
 
         document.getElementById("wb-nab-shuffle").addEventListener("click", function () {
+            normalizeNabokovOrders();
             const list = getFilteredNabokovCards();
             if (list.length < 2) {
                 showToast("当前至少需要 2 张卡片才能洗牌");
@@ -2188,9 +2449,12 @@
     // ==================== 弹窗与导入 ====================
     function openQuotaModal() {
         const slot = getActiveSlot();
+        ensureDailyBaseline(slot);
         document.getElementById("wb-q-target").value = slot.targetWords || "";
+        document.getElementById("wb-q-base").value = Math.max(0, Number(slot.dailyBaseWords) || 0);
         document.getElementById("wb-q-speed").value = slot.speedPer15 || 500;
-        document.getElementById("wb-q-days").value = slot.planDays || "";
+        const remPlanDays = slot.planEndDate ? calcRemainingPlanDays(slot) : (slot.planDays || "");
+        document.getElementById("wb-q-days").value = remPlanDays || "";
         document.getElementById("wb-q-block").value = String(slot.blockMin || timerPresetMin || 15);
         updateQuotaPreview();
         document.getElementById("wb-quota-modal").classList.add("show");
@@ -2199,12 +2463,16 @@
     function updateQuotaPreview() {
         const slot = getActiveSlot();
         const target = Math.max(0, Number(document.getElementById("wb-q-target").value) || 0);
+        const baseRaw = document.getElementById("wb-q-base").value.trim();
+        const baseWords = baseRaw === "" ? Math.max(0, Number(slot.currentWords) || 0) : Math.max(0, Number(baseRaw) || 0);
         const speed15 = Math.max(1, Number(document.getElementById("wb-q-speed").value) || 500);
         const inputDays = Math.max(0, Number(document.getElementById("wb-q-days").value) || 0);
         const blockMin = Number(document.getElementById("wb-q-block").value) || 15;
         const days = inputDays > 0 ? inputDays : (calcDaysToDeadline(slot.deadline) || 1);
         const current = Math.max(0, Number(slot.currentWords) || 0);
         const remain = Math.max(0, target - current);
+        const startRemain = Math.max(0, target - baseWords);
+        const writtenToday = Math.max(0, current - baseWords);
         const el = document.getElementById("wb-q-result");
 
         if (target <= 0) {
@@ -2212,18 +2480,29 @@
             return;
         }
         if (remain <= 0) {
-            el.textContent = "字数已达标！现在可以安心切到「粗修」或「精修」阶段啦。";
+            el.textContent = "总字数已达标！现在可以安心切到「粗修」或「精修」阶段啦。";
             return;
         }
         const speedPerMin = speed15 / 15;
         const wordsPerBlock = Math.max(1, speedPerMin * blockMin);
         const totalHours = (remain / (speedPerMin * 60)).toFixed(1);
-        const dailyWords = Math.ceil(remain / days);
-        const dailyMins = Math.ceil(dailyWords / speedPerMin);
-        const dailyBlocks = Math.max(1, Math.ceil(dailyWords / wordsPerBlock));
+        const dailyTarget = Math.ceil(startRemain / days);
+        const todayRemain = Math.max(0, dailyTarget - writtenToday);
+
+        if (days > 1 && todayRemain === 0) {
+            const over = Math.max(0, writtenToday - dailyTarget);
+            el.textContent =
+                "分 " + days + " 天完成，今日固定配额为 " + fmtNum(dailyTarget) + " 字。\n" +
+                "你今天已经写了 " + fmtNum(writtenToday) + " 字" + (over > 0 ? ("（超额 +" + fmtNum(over) + " 字）") : "") + "，今日配额已完成，可以安心去休息啦！\n" +
+                "（明天起剩余 " + fmtNum(remain) + " 字将自动分摊到剩下的 " + (days - 1) + " 天。）";
+            return;
+        }
+
+        const todayMins = Math.ceil(todayRemain / speedPerMin);
+        const todayBlocks = Math.max(1, Math.ceil(todayRemain / wordsPerBlock));
         el.textContent =
-            "按你的速度（约 " + Math.round(speedPerMin * 60) + " 字/小时），写完剩余 " + fmtNum(remain) + " 字大约还需要 " + totalHours + " 小时。\n" +
-            "分 " + days + " 天完成的话，每天只需写 " + fmtNum(dailyWords) + " 字（约 " + dailyMins + " 分钟，还需要工作 " + dailyBlocks + " 个 " + blockMin + " 分钟）。";
+            "按你的速度（约 " + Math.round(speedPerMin * 60) + " 字/小时），全文剩余 " + fmtNum(remain) + " 字约需 " + totalHours + " 小时。\n" +
+            "分 " + days + " 天完成：今日配额 " + fmtNum(dailyTarget) + " 字（今日已写 " + fmtNum(writtenToday) + " 字），今天还需写 " + fmtNum(todayRemain) + " 字（约 " + todayMins + " 分钟，" + todayBlocks + " 个 " + blockMin + " 分钟）。";
     }
 
     function openArchiveModal(mode, payload) {
@@ -2370,6 +2649,7 @@
             state.global.archive = replaceMode ? incoming : mergeById(state.global.archive, incoming);
         }
 
+        rescueOrphanedNabokovCards();
         pendingImportPayload = null;
         document.getElementById("wb-import-modal").classList.remove("show");
         markBackedUp();
@@ -2414,7 +2694,11 @@
         const quote = ENCOURAGE_QUOTES[Math.floor(Math.random() * ENCOURAGE_QUOTES.length)];
         document.getElementById("wb-encourage-quote").textContent = quote;
         const slot = getActiveSlot();
+        checkinSlotId = slot.id;
+        pendingUnloggedFocusMin = lastFinishedMinutes;
         const prevWords = Math.max(0, Number(slot.currentWords) || 0);
+        const slotHintEl = document.getElementById("wb-checkin-slot-hint");
+        if (slotHintEl) slotHintEl.textContent = "本轮打卡目标稿件：「" + slot.title + "」（" + lastFinishedMinutes + " 分钟）";
         document.getElementById("wb-checkin-prev").value = prevWords;
         document.getElementById("wb-checkin-now").value = "";
         updateCheckinDelta();
@@ -2538,7 +2822,12 @@
             input.value = slot.deadline || "";
         }
 
+        const arcBtn = document.getElementById("wb-slot-archive");
         if (slot.archivedAt) {
+            if (arcBtn) {
+                const hasRec = !!(slot.archivedRecordId && state.global.archive.some(function (a) { return a.id === slot.archivedRecordId; }));
+                arcBtn.textContent = hasRec ? "修改归档" : "完稿归档";
+            }
             if (kicker) kicker.textContent = "已完稿归档";
             badge.textContent = "完稿时间 " + slot.archivedAt;
             badge.className = "wb-deadline-readout ok";
@@ -2552,6 +2841,7 @@
             return;
         }
 
+        if (arcBtn) arcBtn.textContent = "完稿归档";
         if (kicker) kicker.textContent = "截稿时间";
         if (input) input.style.display = "";
         if (arcBar) arcBar.style.display = "none";
@@ -2583,8 +2873,11 @@
         const stagePanel = document.getElementById("wb-stage-panel");
 
         quotaEl.className = "wb-quota-readout";
+        timerPlanEl.style.color = "";
+        timerPlanEl.style.background = "";
+        timerPlanEl.style.borderLeftColor = "";
 
-        // ---- 阶段 1：草稿模式（字数推进 + 专注块配额反馈） ----
+        // ---- 阶段 1：草稿模式（字数推进 + 固定日配额与休息提示） ----
         if (stage === "draft") {
             stagePanel.classList.remove("show");
 
@@ -2625,12 +2918,26 @@
 
             textEl.textContent = "草稿进度 " + pct + "%（还差 " + fmtNum(m.remain) + " 字）";
 
-            if (m.urgent24h) {
-                quotaEl.textContent = "冲刺：还差 " + fmtNum(m.remain) + " 字（还需要工作 " + m.dailyBlocks + " 个 " + m.blockMin + " 分钟）";
-                timerPlanEl.textContent = "冲刺配额：还需 " + m.dailyBlocks + " × " + m.blockMin + "m 专注";
-            } else if (m.days > 0) {
-                quotaEl.textContent = "今日需写 " + fmtNum(m.dailyWords) + " 字（还需要工作 " + m.dailyBlocks + " 个 " + m.blockMin + " 分钟）";
-                timerPlanEl.textContent = "今日计划：还需 " + m.dailyBlocks + " × " + m.blockMin + "m（" + fmtNum(m.dailyWords) + "字）";
+            if (m.todayDone) {
+                quotaEl.className = "wb-quota-readout ok";
+                quotaEl.textContent = m.todayOver > 0
+                    ? ("今日配额已超额完成（今日已写 " + fmtNum(m.writtenToday) + " / " + fmtNum(m.dailyTarget) + " 字，多写 " + fmtNum(m.todayOver) + " 字），快去休息吧！")
+                    : ("今日配额已完成（今日已写 " + fmtNum(m.writtenToday) + " / " + fmtNum(m.dailyTarget) + " 字），可以安心去休息啦！");
+                timerPlanEl.style.color = "var(--ok)";
+                timerPlanEl.style.background = "var(--ok-bg)";
+                timerPlanEl.style.borderLeftColor = "var(--ok)";
+                timerPlanEl.textContent = m.todayOver > 0
+                    ? ("今日配额已完成（+" + fmtNum(m.todayOver) + "字） · 可以休息啦")
+                    : "今日配额已完成 · 可以去休息啦";
+            } else if (m.isFinalDay) {
+                quotaEl.textContent = "今日收官：还差 " + fmtNum(m.remain) + " 字（还需要工作 " + m.todayBlocks + " 个 " + m.blockMin + " 分钟）";
+                timerPlanEl.textContent = "冲刺配额：还需 " + m.todayBlocks + " × " + m.blockMin + "m 专注";
+            } else if (m.hasPlan) {
+                const progStr = m.writtenToday > 0
+                    ? ("今日进度 " + fmtNum(m.writtenToday) + "/" + fmtNum(m.dailyTarget) + "，")
+                    : "";
+                quotaEl.textContent = "今日还需写 " + fmtNum(m.todayRemain) + " 字（" + progStr + "还需工作 " + m.todayBlocks + " 个 " + m.blockMin + " 分钟）";
+                timerPlanEl.textContent = "今日计划：还需 " + m.todayBlocks + " × " + m.blockMin + "m（" + fmtNum(m.todayRemain) + "字）";
             } else {
                 quotaEl.textContent = "按当前时速，写完还需工作 " + m.totalBlocks + " 个 " + m.blockMin + " 分钟";
                 timerPlanEl.textContent = "总计约需 " + m.totalBlocks + " × " + m.blockMin + "m 专注";
@@ -3145,9 +3452,11 @@
         });
 
         cards.forEach(function (src) {
+            const explicitTargets = new Set();
             const seenInline = new Set();
             (src.links || []).forEach(function (lk) {
                 if (backlinksMap.has(lk.targetId)) {
+                    explicitTargets.add(lk.targetId);
                     const relInfo = LUHMANN_RELATIONS[lk.rel] || LUHMANN_RELATIONS.extend;
                     backlinksMap.get(lk.targetId).push({
                         fromCard: src,
@@ -3160,7 +3469,7 @@
             let m;
             while ((m = re.exec(src.body || "")) !== null) {
                 const target = codeMap.get(m[1].trim().toLowerCase());
-                if (target && target.id !== src.id && !seenInline.has(target.id)) {
+                if (target && target.id !== src.id && !explicitTargets.has(target.id) && !seenInline.has(target.id)) {
                     seenInline.add(target.id);
                     backlinksMap.get(target.id).push({
                         fromCard: src,
@@ -3545,7 +3854,13 @@
         return !!(nc.backTime || nc.backLexicon || nc.backForeshadow || nc.backNote);
     }
 
+    function normalizeNabokovOrders() {
+        const scoped = getNabokovScopedCards();
+        scoped.forEach(function (c, i) { c.order = i * 10; });
+    }
+
     function moveNabCard(list, idx, mode) {
+        normalizeNabokovOrders();
         if (mode === "up" && idx > 0) {
             const tmp = list[idx - 1].order;
             list[idx - 1].order = list[idx].order;
@@ -3556,7 +3871,7 @@
             list[idx].order = tmp;
         } else if (mode === "top" && idx > 0) {
             const minOrd = list.reduce(function (m, x) { return Math.min(m, Number(x.order) || 0); }, list[0].order);
-            list[idx].order = minOrd - 1;
+            list[idx].order = minOrd - 10;
         } else {
             return;
         }
@@ -3983,7 +4298,11 @@
             delBtn.addEventListener("click", function () {
                 if (!confirm("确定从旧手稿堆删除「" + a.title + "」吗？")) return;
                 state.global.archive = state.global.archive.filter(function (x) { return x.id !== a.id; });
-                saveState();
+                state.slots.forEach(function (s) {
+                    if (s.archivedRecordId === a.id) s.archivedRecordId = "";
+                });
+                saveState("major");
+                renderDeadline();
                 renderArchive();
             });
 

@@ -1,6 +1,6 @@
 /* =====================================================================
-   《蛾的写字台 / The Secrétaire of Dustymoth》v3.2 工作台引擎（workbench.js）
-   v3.2 更新：文案精简为「休息」；修复删字后配额归零、截稿日提前被旧计划盖住、删槽位致纳博科夫卡变孤儿、重复归档、切稿丢暂停计时/记错稿、合库后调序失效及卢曼重码冲突
+   《蛾的写字台 / The Secrétaire of Dustymoth》v3.3 工作台引擎（workbench.js）
+   v3.3 更新：大草稿箱下方新增「暂弃段落」（支持一键拎出选中段落、插回草稿光标处、单条备注、转存纳博科夫/卢曼卡、独立计字与备份导出）
    v2.4 返修更新：
    1. 字数分配与计时器联动：主页与计时器下方实时显示「还需要工作 X 个 X 分钟」
       （支持在弹窗或计时器档位 5m/10m/15m/25m 随时切换并即时重算）
@@ -220,7 +220,8 @@
             styleRef: "",
             wordBank: "",
             outline: defaultRows,
-            notes: ""
+            notes: "",
+            discarded: []
         };
     }
 
@@ -275,6 +276,14 @@
         s.wordBank = raw.wordBank || "";
         s.outline = Array.isArray(raw.outline) && raw.outline.length ? cloneRows(raw.outline) : s.outline;
         s.notes = raw.notes || "";
+        s.discarded = Array.isArray(raw.discarded) ? raw.discarded.map(function (d) {
+            return {
+                id: d.id || uid("disc"),
+                text: String(d.text || ""),
+                note: String(d.note || ""),
+                createdAt: d.createdAt || nowDateTimeStr()
+            };
+        }).filter(function (d) { return d.text.trim(); }) : [];
         return s;
     }
 
@@ -448,6 +457,8 @@
     let nabSearchText = "";
     let nabFlippedIds = new Set();
     let editingNabId = null;
+    let discardCollapsed = false;
+    let lastNotesCursorPos = null;
     let archiveSearchText = "";
     let lastEditCountAt = 0;
 
@@ -1079,11 +1090,32 @@
             '      <span class="wb-sec-title">大草稿箱 <span class="wb-hint">· 写一个句子也算胜利</span></span>' +
             '      <div class="wb-row">' +
             '        <span id="wb-char-count" class="wb-hint" style="font-family:var(--font-mono);">0 字</span>' +
+            '        <button type="button" class="wb-link-btn accent" id="wb-stash-selection" title="把大草稿箱里鼠标选中的段落直接拎进下方暂弃区">拎出选中</button>' +
             '        <button type="button" class="wb-link-btn accent" id="wb-sync-draft-words">同步到已写</button>' +
             '        <button type="button" class="wb-link-btn" id="wb-copy-draft">复制草稿</button>' +
             '      </div>' +
             '    </div>' +
             '    <textarea id="wb-notes" class="wb-draft-paper" placeholder="灵光一闪的台词、练笔片段都可以先扔在这里..."></textarea>' +
+            '    <section class="wb-discard-section">' +
+            '      <div class="wb-sec-head">' +
+            '        <span class="wb-sec-title">暂弃段落 <span id="wb-discard-summary" class="wb-hint">· 0 条（不计入正文）</span></span>' +
+            '        <div class="wb-row">' +
+            '          <button type="button" class="wb-link-btn" id="wb-discard-manual-toggle">+ 手动存入</button>' +
+            '          <button type="button" class="wb-link-btn" id="wb-discard-collapse">收起</button>' +
+            '        </div>' +
+            '      </div>' +
+            '      <div id="wb-discard-body" class="wb-discard-body">' +
+            '        <div id="wb-discard-add-box" class="wb-discard-add-box">' +
+            '          <input type="text" id="wb-discard-note-in" class="wb-input" placeholder="简短备注（选填，如：原第三场 / 节奏太拖但比喻不错）">' +
+            '          <textarea id="wb-discard-text-in" class="wb-textarea wb-serif" rows="3" placeholder="粘贴或写下暂时弃用但舍不得删的段落..."></textarea>' +
+            '          <div class="wb-row" style="justify-content:flex-end;">' +
+            '            <button type="button" class="wb-link-btn" id="wb-discard-add-cancel">取消</button>' +
+            '            <button type="button" class="wb-btn wb-btn-primary wb-btn-sm" id="wb-discard-add-save">收入暂弃区</button>' +
+            '          </div>' +
+            '        </div>' +
+            '        <div id="wb-discard-list"></div>' +
+            '      </div>' +
+            '    </section>' +
             '  </div>' +
 
             '  <!-- 页签 5：全局抽屉 -->' +
@@ -1811,6 +1843,99 @@
             saveState("major");
             renderProgress();
             showToast("已将草稿箱字数（" + fmtNum(chars) + " 字）同步到已写字数");
+        });
+
+        // 记录大草稿箱最后的光标位置，方便暂弃段落一键精准插回
+        const notesEl = document.getElementById("wb-notes");
+        ["keyup", "mouseup", "blur", "select"].forEach(function (evtName) {
+            notesEl.addEventListener(evtName, function () {
+                if (typeof notesEl.selectionStart === "number") {
+                    lastNotesCursorPos = notesEl.selectionStart;
+                }
+            });
+        });
+
+        // 一键把大草稿箱里选中的文字拎进「暂弃段落」
+        document.getElementById("wb-stash-selection").addEventListener("click", function () {
+            const ta = document.getElementById("wb-notes");
+            const start = ta.selectionStart;
+            const end = ta.selectionEnd;
+            if (typeof start !== "number" || typeof end !== "number" || start === end) {
+                showToast("请先在大草稿箱里用鼠标划选要拎出的段落");
+                return;
+            }
+            const rawVal = ta.value;
+            const selected = rawVal.slice(start, end).trim();
+            if (!selected) {
+                showToast("选中的内容是空白的哦");
+                return;
+            }
+            const slot = getActiveSlot();
+            if (!Array.isArray(slot.discarded)) slot.discarded = [];
+            slot.discarded.unshift({
+                id: uid("disc"),
+                text: selected,
+                note: "",
+                createdAt: nowDateTimeStr()
+            });
+
+            // 清理剪掉后可能留下的多余空行
+            const before = rawVal.slice(0, start);
+            const after = rawVal.slice(end);
+            let merged = before + after;
+            merged = merged.replace(/\n{3,}/g, "\n\n").replace(/^\n+/, "");
+            ta.value = merged;
+            slot.notes = merged;
+            lastNotesCursorPos = Math.min(start, merged.length);
+            updateCharCount();
+            discardCollapsed = false;
+            saveState("major");
+            renderDiscarded();
+            showToast("已将选中段落（" + fmtNum(countChars(selected)) + " 字）拎入暂弃区");
+        });
+
+        // 暂弃区：折叠 / 展开 & 手动存入
+        document.getElementById("wb-discard-collapse").addEventListener("click", function () {
+            discardCollapsed = !discardCollapsed;
+            renderDiscarded();
+        });
+
+        document.getElementById("wb-discard-manual-toggle").addEventListener("click", function () {
+            discardCollapsed = false;
+            renderDiscarded();
+            const box = document.getElementById("wb-discard-add-box");
+            box.classList.toggle("show");
+            if (box.classList.contains("show")) {
+                document.getElementById("wb-discard-text-in").focus();
+            }
+        });
+
+        document.getElementById("wb-discard-add-cancel").addEventListener("click", function () {
+            document.getElementById("wb-discard-add-box").classList.remove("show");
+        });
+
+        document.getElementById("wb-discard-add-save").addEventListener("click", function () {
+            const textEl = document.getElementById("wb-discard-text-in");
+            const noteEl = document.getElementById("wb-discard-note-in");
+            const text = textEl.value.trim();
+            if (!text) {
+                showToast("先粘贴或写下要暂存的段落吧");
+                return;
+            }
+            const slot = getActiveSlot();
+            if (!Array.isArray(slot.discarded)) slot.discarded = [];
+            slot.discarded.unshift({
+                id: uid("disc"),
+                text: text,
+                note: noteEl.value.trim(),
+                createdAt: nowDateTimeStr()
+            });
+            textEl.value = "";
+            noteEl.value = "";
+            document.getElementById("wb-discard-add-box").classList.remove("show");
+            saveState("major");
+            renderDiscarded();
+            showToast("已收入暂弃段落");
         });
 
         document.getElementById("wb-copy-draft").addEventListener("click", function () {
@@ -2785,6 +2910,7 @@
         document.getElementById("wb-word-bank").value = slot.wordBank || "";
         document.getElementById("wb-notes").value = slot.notes || "";
         updateCharCount();
+        renderDiscarded();
         renderChecklist();
         renderCharacters();
         renderOutline();
@@ -3071,6 +3197,188 @@
     function updateCharCount() {
         const slot = getActiveSlot();
         document.getElementById("wb-char-count").textContent = fmtNum(countChars(slot.notes)) + " 字";
+    }
+
+    function insertTextIntoDraft(snippet) {
+        const slot = getActiveSlot();
+        const ta = document.getElementById("wb-notes");
+        const cur = ta.value || "";
+        const pos = (typeof lastNotesCursorPos === "number" && lastNotesCursorPos >= 0 && lastNotesCursorPos <= cur.length)
+            ? lastNotesCursorPos
+            : cur.length;
+        const prefix = cur.slice(0, pos);
+        const suffix = cur.slice(pos);
+        const needPreGap = prefix.length > 0 && !prefix.endsWith("\n");
+        const needPostGap = suffix.length > 0 && !suffix.startsWith("\n");
+        const inserted = (needPreGap ? "\n\n" : "") + snippet + (needPostGap ? "\n\n" : "");
+        const nextVal = prefix + inserted + suffix;
+        ta.value = nextVal;
+        slot.notes = nextVal;
+        lastNotesCursorPos = (prefix + inserted).length;
+        updateCharCount();
+    }
+
+    function renderDiscarded() {
+        const slot = getActiveSlot();
+        const list = Array.isArray(slot.discarded) ? slot.discarded : [];
+        const summaryEl = document.getElementById("wb-discard-summary");
+        const bodyEl = document.getElementById("wb-discard-body");
+        const collapseBtn = document.getElementById("wb-discard-collapse");
+        const listEl = document.getElementById("wb-discard-list");
+        if (!summaryEl || !bodyEl || !listEl) return;
+
+        const totalChars = list.reduce(function (acc, d) { return acc + countChars(d.text); }, 0);
+        summaryEl.textContent = "· " + list.length + " 条" + (totalChars > 0 ? ("（共 " + fmtNum(totalChars) + " 字，不计入正文）") : "（不计入正文）");
+        bodyEl.classList.toggle("collapsed", discardCollapsed);
+        if (collapseBtn) collapseBtn.textContent = discardCollapsed ? "展开" : "收起";
+
+        listEl.innerHTML = "";
+        if (!list.length) {
+            const empty = document.createElement("div");
+            empty.className = "wb-hint";
+            empty.textContent = "暂无暂弃段落。在大草稿箱里选中不满意的文字，点右上角「拎出选中」就能收进这里。";
+            listEl.appendChild(empty);
+            return;
+        }
+
+        list.forEach(function (item) {
+            const card = document.createElement("div");
+            card.className = "wb-discard-card";
+
+            const meta = document.createElement("div");
+            meta.className = "wb-discard-meta";
+            const leftMeta = document.createElement("span");
+            leftMeta.textContent = fmtNum(countChars(item.text)) + " 字 · " + (item.createdAt || "");
+            meta.appendChild(leftMeta);
+
+            const noteIn = document.createElement("input");
+            noteIn.type = "text";
+            noteIn.className = "wb-discard-note-input";
+            noteIn.value = item.note || "";
+            noteIn.placeholder = "加一句备注（如：原放第三场 / 舍不得删的比喻）...";
+            noteIn.addEventListener("input", function () {
+                item.note = noteIn.value;
+                saveState();
+            });
+
+            const textEl = document.createElement("div");
+            textEl.className = "wb-discard-text";
+            textEl.textContent = item.text;
+
+            const foot = document.createElement("div");
+            foot.className = "wb-discard-foot";
+
+            const leftActs = document.createElement("div");
+            leftActs.className = "wb-row";
+
+            const restoreBtn = document.createElement("button");
+            restoreBtn.type = "button";
+            restoreBtn.className = "wb-link-btn accent";
+            restoreBtn.textContent = "移回草稿箱";
+            restoreBtn.title = "插入大草稿箱上次光标处（或末尾），并从暂弃区移除";
+            restoreBtn.addEventListener("click", function () {
+                insertTextIntoDraft(item.text);
+                slot.discarded = slot.discarded.filter(function (x) { return x.id !== item.id; });
+                saveState("major");
+                renderDiscarded();
+                showToast("已移回大草稿箱");
+            });
+
+            const copyBtn = document.createElement("button");
+            copyBtn.type = "button";
+            copyBtn.className = "wb-link-btn";
+            copyBtn.textContent = "复制";
+            copyBtn.addEventListener("click", function () {
+                if (navigator.clipboard && navigator.clipboard.writeText) {
+                    navigator.clipboard.writeText(item.text).then(function () {
+                        showToast("已复制该暂弃段落");
+                    }).catch(function () {
+                        showToast("复制失败，请手动选中复制");
+                    });
+                }
+            });
+
+            leftActs.appendChild(restoreBtn);
+            leftActs.appendChild(copyBtn);
+
+            const rightActs = document.createElement("div");
+            rightActs.className = "wb-row";
+
+            const toNabBtn = document.createElement("button");
+            toNabBtn.type = "button";
+            toNabBtn.className = "wb-link-btn";
+            toNabBtn.textContent = "转纳博科夫卡";
+            toNabBtn.title = "转存到当前稿件的纳博科夫盒（方便非线性重排或跨篇留用）";
+            toNabBtn.addEventListener("click", function () {
+                const firstLine = (item.note || item.text.split(/\n/)[0] || "暂弃片段").slice(0, 22);
+                const maxOrd = state.global.nabokovCards.reduce(function (m, x) { return Math.max(m, Number(x.order) || 0); }, -1);
+                state.global.nabokovCards.push({
+                    id: uid("nab"),
+                    slotId: slot.id,
+                    category: "scene",
+                    chapter: "",
+                    title: firstLine,
+                    front: item.text,
+                    backTime: "",
+                    backLexicon: "",
+                    backForeshadow: "",
+                    backNote: item.note ? ("来自暂弃段落：" + item.note) : "来自大草稿箱暂弃段落",
+                    order: maxOrd + 10,
+                    createdAt: nowDateTimeStr()
+                });
+                saveState("major");
+                renderNabokov();
+                showToast("已转存一份到当前稿件的「纳博科夫盒」");
+            });
+
+            const toLuhBtn = document.createElement("button");
+            toLuhBtn.type = "button";
+            toLuhBtn.className = "wb-link-btn";
+            toLuhBtn.textContent = "转闪念卡";
+            toLuhBtn.title = "转存为卢曼闪念卡（跨稿件通用素材库）";
+            toLuhBtn.addEventListener("click", function () {
+                const nextCode = getNextTopCode(state.global.cards);
+                const firstLine = (item.note || item.text.split(/\n/)[0] || "暂弃片段").slice(0, 22);
+                state.global.cards.unshift({
+                    id: uid("card"),
+                    code: nextCode,
+                    type: "fleeting",
+                    title: firstLine,
+                    source: "来自稿件《" + slot.title + "》暂弃段落",
+                    tags: ["暂弃打捞"],
+                    body: item.text,
+                    links: [],
+                    createdAt: nowDateTimeStr()
+                });
+                saveState("major");
+                renderCards();
+                showToast("已转存为卢曼闪念卡（编码 " + nextCode + "）");
+            });
+
+            const delBtn = document.createElement("button");
+            delBtn.type = "button";
+            delBtn.className = "wb-link-btn danger";
+            delBtn.textContent = "彻底删除";
+            delBtn.addEventListener("click", function () {
+                if (!confirm("确定彻底删除这条暂弃段落吗？删除后无法找回。")) return;
+                slot.discarded = slot.discarded.filter(function (x) { return x.id !== item.id; });
+                saveState("major");
+                renderDiscarded();
+            });
+
+            rightActs.appendChild(toNabBtn);
+            rightActs.appendChild(toLuhBtn);
+            rightActs.appendChild(delBtn);
+
+            foot.appendChild(leftActs);
+            foot.appendChild(rightActs);
+
+            card.appendChild(meta);
+            card.appendChild(noteIn);
+            card.appendChild(textEl);
+            card.appendChild(foot);
+            listEl.appendChild(card);
+        });
     }
 
     function renderLampBar() {
@@ -4365,6 +4673,16 @@
         lines.push("【文风基准段落】\n" + (s.styleRef || "（空）") + "\n");
         lines.push("【本篇意象 / 情绪库】\n" + (s.wordBank || "（空）") + "\n");
         lines.push("【大草稿箱】\n" + (s.notes || "（空）") + "\n");
+
+        if (Array.isArray(s.discarded) && s.discarded.length) {
+            lines.push("【暂弃段落（共 " + s.discarded.length + " 条）】");
+            s.discarded.forEach(function (d, idx) {
+                lines.push("\n--- 暂弃 " + (idx + 1) + "（" + countChars(d.text) + " 字 · " + (d.createdAt || "") + "）---");
+                if (d.note) lines.push("备注：" + d.note);
+                lines.push(d.text);
+            });
+            lines.push("");
+        }
 
         downloadFile(safeFileName(s.title) + "_工作台备份.txt", lines.join("\n"));
     }

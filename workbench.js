@@ -1,6 +1,6 @@
 /* =====================================================================
-   《蛾的写字台 / The Secrétaire of Dustymoth》v3.3 工作台引擎（workbench.js）
-   v3.3 更新：大草稿箱下方新增「暂弃段落」（支持一键拎出选中段落、插回草稿光标处、单条备注、转存纳博科夫/卢曼卡、独立计字与备份导出）
+   《蛾的写字台 / The Secrétaire of Dustymoth》v3.4 工作台引擎（workbench.js）
+   v3.4 更新：纳博科夫盒支持「当前专属 ↔ 全局通用」一键互转/复用到当前稿、跨稿改归属、批量转全局、全部翻背/翻正、实时计数与章节隔板自动联想
    v2.4 返修更新：
    1. 字数分配与计时器联动：主页与计时器下方实时显示「还需要工作 X 个 X 分钟」
       （支持在弹窗或计时器档位 5m/10m/15m/25m 随时切换并即时重算）
@@ -1209,7 +1209,8 @@
             '              <option value="character">人物切片</option>' +
             '            </select>' +
             '            <input type="text" id="wb-nab-title" class="wb-input" placeholder="这一幕或这一个瞬间的简短题名">' +
-            '            <input type="text" id="wb-nab-chapter" class="wb-input" placeholder="章节/隔板（选填）">' +
+            '            <input type="text" id="wb-nab-chapter" list="wb-nab-chapter-datalist" class="wb-input" placeholder="章节/隔板（选填）">' +
+            '            <datalist id="wb-nab-chapter-datalist"></datalist>' +
             '          </div>' +
             '          <textarea id="wb-nab-front" class="wb-textarea wb-serif" rows="3" placeholder="【正面 · 正文段落】直接写片段、动作或对话，不必按先后顺序..."></textarea>' +
             '          <button type="button" class="wb-nab-back-toggle" id="wb-nab-back-toggle">▸ 展开卡背 · 控制面板（时空 / 精准备忘 / 伏笔 / 自审批注）</button>' +
@@ -1226,6 +1227,8 @@
             '        <div class="wb-nab-toolbar">' +
             '          <div class="wb-row">' +
             '            <button type="button" class="wb-btn wb-btn-sm" id="wb-nab-shuffle">随机洗牌</button>' +
+            '            <button type="button" class="wb-btn wb-btn-sm" id="wb-nab-flip-all">全部翻背</button>' +
+            '            <button type="button" class="wb-link-btn accent" id="wb-nab-batch-global" title="将当前筛选出的所有专属卡片一键转为全局通用">列表全转全局</button>' +
             '            <button type="button" class="wb-link-btn" id="wb-nab-exp-front">拼合导出(.txt·只导正面)</button>' +
             '            <button type="button" class="wb-link-btn" id="wb-nab-exp-full">拼合导出(.txt·附带背面)</button>' +
             '            <button type="button" class="wb-link-btn" id="wb-nab-exp-json">单导(.json)</button>' +
@@ -1462,6 +1465,9 @@
         editNabModal.innerHTML =
             '<div class="wb-modal">' +
             '  <h3 class="wb-modal-title">编辑纳博科夫索引卡</h3>' +
+            '  <div><span class="wb-sub-label">归属卡盒（可设为全局通用，或调往任意稿件）</span>' +
+            '    <select id="wb-enab-slot" class="wb-tpl-select" style="width:100%;height:36px;"></select>' +
+            '  </div>' +
             '  <div class="wb-row">' +
             '    <div style="width:110px;"><span class="wb-sub-label">性质色标</span>' +
             '      <select id="wb-enab-cat" class="wb-tpl-select" style="width:100%;height:36px;">' +
@@ -1473,7 +1479,7 @@
             '        <option value="character">人物切片</option>' +
             '      </select>' +
             '    </div>' +
-            '    <div style="flex:1;"><span class="wb-sub-label">归属章节 / 隔板</span><input type="text" id="wb-enab-chapter" class="wb-input" placeholder="留空归入未归位碎片"></div>' +
+            '    <div style="flex:1;"><span class="wb-sub-label">归属章节 / 隔板</span><input type="text" id="wb-enab-chapter" list="wb-nab-chapter-datalist" class="wb-input" placeholder="留空归入未归位碎片"></div>' +
             '  </div>' +
             '  <div><span class="wb-sub-label">正面标题</span><input type="text" id="wb-enab-title" class="wb-input"></div>' +
             '  <div><span class="wb-sub-label">正面 · 正文段落</span><textarea id="wb-enab-front" class="wb-textarea wb-serif" rows="4"></textarea></div>' +
@@ -2405,7 +2411,7 @@
             noteEl.value = "";
             saveState("major");
             renderNabokov();
-            showToast("已收入纳博科夫盒");
+            showToast(curSlotId ? "已收入「当前专属」纳博科夫盒" : "已收入「全局通用」纳博科夫盒");
         });
 
         document.getElementById("wb-nab-search").addEventListener("input", function (e) {
@@ -2433,6 +2439,40 @@
             showToast("已随机打乱当前卡片顺序");
         });
 
+        document.getElementById("wb-nab-flip-all").addEventListener("click", function () {
+            const list = getFilteredNabokovCards();
+            if (!list.length) {
+                showToast("当前没有可翻转的卡片");
+                return;
+            }
+            const allFlipped = list.every(function (c) { return nabFlippedIds.has(c.id); });
+            if (allFlipped) {
+                list.forEach(function (c) { nabFlippedIds.delete(c.id); });
+            } else {
+                list.forEach(function (c) { nabFlippedIds.add(c.id); });
+            }
+            renderNabokov();
+        });
+
+        document.getElementById("wb-nab-batch-global").addEventListener("click", function () {
+            if (nabScope !== "slot") return;
+            const list = getFilteredNabokovCards();
+            if (!list.length) {
+                showToast("当前列表没有可转移的卡片");
+                return;
+            }
+            if (!confirm("确定将当前列表中的 " + list.length + " 张卡片全部转为「全局通用」吗？\n（原有正反面内容与章节标记都会保留）")) return;
+            let nextOrd = getNabokovNextOrder("");
+            list.forEach(function (c) {
+                c.slotId = "";
+                c.order = nextOrd;
+                nextOrd += 10;
+            });
+            saveState("major");
+            renderNabokov();
+            showToast("已将 " + list.length + " 张卡片全部转为「全局通用」");
+        });
+
         document.getElementById("wb-nab-exp-front").addEventListener("click", function () { exportNabokovTxt(false); });
         document.getElementById("wb-nab-exp-full").addEventListener("click", function () { exportNabokovTxt(true); });
         document.getElementById("wb-nab-exp-json").addEventListener("click", function () {
@@ -2448,7 +2488,19 @@
         document.getElementById("wb-enab-save").addEventListener("click", function () {
             if (!editingNabId) return;
             const nc = state.global.nabokovCards.find(function (x) { return x.id === editingNabId; });
+            let scopeMovedMsg = "";
             if (nc) {
+                const newSlotId = document.getElementById("wb-enab-slot").value || "";
+                if (newSlotId !== (nc.slotId || "")) {
+                    nc.slotId = newSlotId;
+                    nc.order = getNabokovNextOrder(newSlotId);
+                    if (!newSlotId) {
+                        scopeMovedMsg = "并已移入「全局通用」";
+                    } else {
+                        const tSlot = state.slots.find(function (s) { return s.id === newSlotId; });
+                        scopeMovedMsg = "并已调至《" + (tSlot ? tSlot.title : "目标稿件") + "》";
+                    }
+                }
                 nc.category = NABOKOV_CATS[document.getElementById("wb-enab-cat").value] ? document.getElementById("wb-enab-cat").value : "scene";
                 nc.chapter = document.getElementById("wb-enab-chapter").value.trim();
                 nc.title = document.getElementById("wb-enab-title").value.trim() || "未命名片段";
@@ -2462,7 +2514,7 @@
             document.getElementById("wb-edit-nab-modal").classList.remove("show");
             saveState("major");
             renderNabokov();
-            showToast("已保存纳博科夫卡片修改");
+            showToast(scopeMovedMsg ? ("已保存修改" + scopeMovedMsg) : "已保存纳博科夫卡片修改");
         });
 
         // 码字手账手动记录
@@ -4145,8 +4197,29 @@
         });
     }
 
+    function getNabokovNextOrder(targetSlotId) {
+        const list = state.global.nabokovCards.filter(function (c) {
+            return targetSlotId ? c.slotId === targetSlotId : !c.slotId;
+        });
+        const maxOrd = list.reduce(function (m, x) { return Math.max(m, Number(x.order) || 0); }, -10);
+        return maxOrd + 10;
+    }
+
     function openEditNabokovModal(nc) {
         editingNabId = nc.id;
+        const slotSel = document.getElementById("wb-enab-slot");
+        slotSel.innerHTML = "";
+        const gOpt = document.createElement("option");
+        gOpt.value = "";
+        gOpt.textContent = "全局通用（跨稿件复用）";
+        slotSel.appendChild(gOpt);
+        state.slots.forEach(function (s) {
+            const opt = document.createElement("option");
+            opt.value = s.id;
+            opt.textContent = "专属：" + s.title;
+            slotSel.appendChild(opt);
+        });
+        slotSel.value = nc.slotId || "";
         document.getElementById("wb-enab-cat").value = NABOKOV_CATS[nc.category] ? nc.category : "scene";
         document.getElementById("wb-enab-chapter").value = nc.chapter || "";
         document.getElementById("wb-enab-title").value = nc.title || "";
@@ -4188,8 +4261,13 @@
     }
 
     function renderNabokov() {
+        const curSlotId = getActiveSlot().id;
+        const slotCnt = state.global.nabokovCards.filter(function (c) { return c.slotId === curSlotId; }).length;
+        const globalCnt = state.global.nabokovCards.filter(function (c) { return !c.slotId; }).length;
         document.querySelectorAll("#wb-nab-scope-seg .wb-seg-btn").forEach(function (b) {
+            const isSlot = b.dataset.nabscope === "slot";
             b.classList.toggle("active", b.dataset.nabscope === nabScope);
+            b.textContent = isSlot ? ("当前专属 (" + slotCnt + ")") : ("全局通用 (" + globalCnt + ")");
         });
 
         const scoped = getNabokovScopedCards();
@@ -4223,6 +4301,8 @@
         unfBtn.addEventListener("click", function () { nabChapterFilter = "__UNFILED__"; renderNabokov(); });
         chapBar.appendChild(unfBtn);
 
+        const chapDatalist = document.getElementById("wb-nab-chapter-datalist");
+        if (chapDatalist) chapDatalist.innerHTML = "";
         Array.from(chapSet).forEach(function (ch) {
             const b = document.createElement("button");
             b.type = "button";
@@ -4230,6 +4310,11 @@
             b.textContent = ch;
             b.addEventListener("click", function () { nabChapterFilter = ch; renderNabokov(); });
             chapBar.appendChild(b);
+            if (chapDatalist) {
+                const opt = document.createElement("option");
+                opt.value = ch;
+                chapDatalist.appendChild(opt);
+            }
         });
 
         // 2. 性质色标筛选栏
@@ -4250,8 +4335,18 @@
             catBar.appendChild(b);
         });
 
-        // 3. 卡片列表
+        // 3. 卡片列表与顶部工具按钮状态
         const filtered = getFilteredNabokovCards();
+        const flipAllBtn = document.getElementById("wb-nab-flip-all");
+        if (flipAllBtn) {
+            const allFlipped = filtered.length > 0 && filtered.every(function (c) { return nabFlippedIds.has(c.id); });
+            flipAllBtn.textContent = allFlipped ? "全部翻正" : "全部翻背";
+            flipAllBtn.disabled = !filtered.length;
+        }
+        const batchGlobalBtn = document.getElementById("wb-nab-batch-global");
+        if (batchGlobalBtn) {
+            batchGlobalBtn.style.display = (nabScope === "slot" && filtered.length > 0) ? "inline-block" : "none";
+        }
         listEl.innerHTML = "";
         if (!filtered.length) {
             const empty = document.createElement("div");
@@ -4390,16 +4485,73 @@
             const actBtns = document.createElement("div");
             actBtns.className = "wb-row";
 
+            if (nc.slotId) {
+                const toGlobalBtn = document.createElement("button");
+                toGlobalBtn.type = "button";
+                toGlobalBtn.className = "wb-link-btn accent";
+                toGlobalBtn.textContent = "转为全局";
+                toGlobalBtn.title = "移入「全局通用」盒，以后所有稿件都能看到与复用";
+                toGlobalBtn.addEventListener("click", function () {
+                    nc.slotId = "";
+                    nc.order = getNabokovNextOrder("");
+                    saveState("major");
+                    renderNabokov();
+                    showToast("已将「" + nc.title + "」转为全局通用卡片");
+                });
+                actBtns.appendChild(toGlobalBtn);
+            } else {
+                const reuseBtn = document.createElement("button");
+                reuseBtn.type = "button";
+                reuseBtn.className = "wb-link-btn accent";
+                reuseBtn.textContent = "复用到当前稿";
+                reuseBtn.title = "复制一份进当前稿件的专属盒，保留全局母本不消失";
+                reuseBtn.addEventListener("click", function () {
+                    const slot = getActiveSlot();
+                    state.global.nabokovCards.push({
+                        id: uid("nab"),
+                        slotId: slot.id,
+                        category: nc.category,
+                        chapter: nc.chapter,
+                        title: nc.title,
+                        front: nc.front,
+                        backTime: nc.backTime,
+                        backLexicon: nc.backLexicon,
+                        backForeshadow: nc.backForeshadow,
+                        backNote: nc.backNote,
+                        order: getNabokovNextOrder(slot.id),
+                        createdAt: nowDateTimeStr()
+                    });
+                    saveState("major");
+                    renderNabokov();
+                    showToast("已复制一份到《" + slot.title + "》的专属盒（全局母本保留）");
+                });
+
+                const moveSlotBtn = document.createElement("button");
+                moveSlotBtn.type = "button";
+                moveSlotBtn.className = "wb-link-btn";
+                moveSlotBtn.textContent = "移入当前稿";
+                moveSlotBtn.title = "直接将这张全局卡片迁入当前稿件专属盒";
+                moveSlotBtn.addEventListener("click", function () {
+                    const slot = getActiveSlot();
+                    nc.slotId = slot.id;
+                    nc.order = getNabokovNextOrder(slot.id);
+                    saveState("major");
+                    renderNabokov();
+                    showToast("已将「" + nc.title + "」移入《" + slot.title + "》专属盒");
+                });
+
+                actBtns.appendChild(reuseBtn);
+                actBtns.appendChild(moveSlotBtn);
+            }
+
             const toDraft = document.createElement("button");
             toDraft.type = "button";
             toDraft.className = "wb-link-btn";
             toDraft.textContent = "塞进草稿";
+            toDraft.title = "插入当前稿件大草稿箱上次光标处（或文末）";
             toDraft.addEventListener("click", function () {
-                const slot = getActiveSlot();
                 const snippet = "【" + nc.title + "】\n" + (nc.front || "");
-                slot.notes = slot.notes ? (slot.notes + "\n\n" + snippet) : snippet;
-                document.getElementById("wb-notes").value = slot.notes;
-                updateCharCount();
+                insertTextIntoDraft(snippet);
                 saveState();
                 showToast("已塞进当前稿件的「大草稿箱」");
             });
